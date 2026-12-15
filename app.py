@@ -34,8 +34,8 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Voz fluida y natural (rate +6%)
-        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+6%")
+        # 1. Voz fluida y natural (rate +8%)
+        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+8%")
         sentence_chunks = []
         with open(raw_audio, "wb") as audio_file:
             async for chunk in communicate.stream():
@@ -46,7 +46,7 @@ async def crear_video(req: VideoRequest):
                     dur_ms = chunk["duration"] / 10000
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
 
-        # 2. Subtitulos ASS en Montserrat respetando puntuacion
+        # 2. Subtitulos ASS sincronizados sin retraso y tamaño 36
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -57,7 +57,7 @@ PlayResY: 1024
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Montserrat,30,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.2,0,1,2.8,1,2,30,30,120,1
+Style: Default,Montserrat,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.2,0,1,3.2,1,2,30,30,130,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -68,47 +68,53 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     clauses = [c.strip() for c in re.split(r'[.,;:!?¿¡]+', s_text) if c.strip()]
                     if not clauses:
                         continue
-                    total_chars = sum(len(c) + 3 for c in clauses)
+                    total_chars = sum(len(c) for c in clauses)
                     curr = s_start
                     for clause in clauses:
-                        c_dur = s_dur * ((len(clause) + 3) / total_chars)
+                        c_dur = (s_dur * 0.94) * (len(clause) / total_chars)
                         words = clause.split()
                         groups = [words[i:i+3] for i in range(0, len(words), 3)]
-                        g_chars = sum(sum(len(w) for w in g) + 1 for g in groups)
+                        g_chars = sum(sum(len(w) for w in g) for g in groups)
                         g_curr = curr
                         for g in groups:
-                            g_dur = c_dur * ((sum(len(w) for w in g) + 1) / g_chars)
+                            g_dur = c_dur * (sum(len(w) for w in g) / max(1, g_chars))
                             t_start = format_ass_time(g_curr)
                             t_end = format_ass_time(g_curr + g_dur)
                             text_chunk = " ".join(g).upper()
-                            anim = r"{\fscx88\fscy88\t(0,75,\fscx100\fscy100)}" + text_chunk
+                            anim = r"{\fscx88\fscy88\t(0,65,\fscx100\fscy100)}" + text_chunk
                             f.write(f"Dialogue: 0,{t_start},{t_end},Default,,0,0,0,,{anim}\n")
                             g_curr += g_dur
                         curr += c_dur
 
-        # 3. Melodia ambiental audible en altavoces de celular
+        # 3. Fondo musical ambiental audible (acorde calido con pulso suave)
         subprocess.run([
             "ffmpeg", "-y", "-threads", "1", "-f", "lavfi", "-t", "55",
-            "-i", "sine=frequency=440:sample_rate=44100",
-            "-af", "tremolo=f=1.2:d=0.6,lowpass=f=1200,volume=0.055",
+            "-i", "sine=frequency=329.63:sample_rate=44100",
+            "-af", "tremolo=f=1.5:d=0.65,lowpass=f=1000,volume=0.14",
             bgm_path
         ], check=True)
 
         subprocess.run([
             "ffmpeg", "-y", "-threads", "1", "-i", raw_audio, "-i", bgm_path,
-            "-filter_complex", "[0:a]volume=1.2[v];[1:a]volume=1.0[m];[v][m]amix=inputs=2:duration=first",
+            "-filter_complex", "[0:a]volume=1.15[v];[1:a]volume=1.0[m];[v][m]amix=inputs=2:duration=first",
             "-c:a", "libmp3lame", "-b:a", "128k", final_audio
         ], check=True)
         os.remove(bgm_path)
 
-        # 4. Buscar 7 clips distintos en Pixabay calibrados a 576x1024 (cero errores RAM)
+        # 4. Buscar 7 clips coherentes sin mezclar paisajes aleatorios
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
         hits = []
         seen_ids = set()
 
-        for q_try in [query, query.split()[0] if query else "nature", "nature"]:
+        q_list = [query]
+        if query and len(query.split()) > 1:
+            q_list.append(query.split()[-1])
+            q_list.append(query.split()[0])
+        q_list.append("macro wildlife")
+
+        for q_try in q_list:
             if len(hits) >= 7:
                 break
             r = requests.get(api_endpoint, params={"key": req.pixabay_key.strip(), "q": q_try, "per_page": 10}, headers=headers)
@@ -143,7 +149,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video final con subtitulos Montserrat
+        # 5. Ensamblar video final
         try:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
