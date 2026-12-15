@@ -1,4 +1,4 @@
-import os, uuid, subprocess, requests, edge_tts, re
+import os, uuid, subprocess, requests, edge_tts
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -12,7 +12,7 @@ class VideoRequest(BaseModel):
     voz: str = "es-MX-JorgeNeural"
 
 def format_srt_time(ms):
-    s, ms = divmod(int(ms), 1000)
+    s, ms = divmod(max(0, int(ms)), 1000)
     m, s = divmod(s, 60)
     h, m = divmod(m, 60)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
@@ -31,33 +31,37 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Generar voz natural y capturar tiempos palabra por palabra
-        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+12%")
-        words = []
+        # 1. Voz + captura de tiempos compatible con WordBoundary y SentenceBoundary
+        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+14%")
+        word_timings = []
         with open(audio_path, "wb") as audio_file:
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
                     audio_file.write(chunk["data"])
-                elif chunk["type"] == "WordBoundary":
+                elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
                     start_ms = chunk["offset"] / 10000
                     dur_ms = chunk["duration"] / 10000
-                    words.append((start_ms, start_ms + dur_ms, chunk["text"]))
+                    chunk_words = chunk["text"].split()
+                    if chunk_words:
+                        step = dur_ms / len(chunk_words)
+                        for idx_w, w in enumerate(chunk_words):
+                            word_timings.append((start_ms + idx_w * step, start_ms + (idx_w + 1) * step, w))
 
-        # Agrupar subtítulos en bloques dinámicos de máximo 3 palabras
+        # Agrupar en bloques de 3 palabras
         has_subs = False
-        if words:
+        if word_timings:
             has_subs = True
             with open(srt_path, "w", encoding="utf-8") as srt_file:
                 idx_sub = 1
-                for i in range(0, len(words), 3):
-                    group = words[i:i+3]
+                for i in range(0, len(word_timings), 3):
+                    group = word_timings[i:i+3]
                     t_start = format_srt_time(group[0][0])
-                    t_end = format_srt_time(group[-1][1] + 150)
+                    t_end = format_srt_time(group[-1][1] + 80)
                     text_chunk = " ".join(w[2] for w in group).upper()
                     srt_file.write(f"{idx_sub}\n{t_start} --> {t_end}\n{text_chunk}\n\n")
                     idx_sub += 1
 
-        # 2. Buscar hasta 10 clips reales y relevantes en Pixabay (filtrando resultados no deseados)
+        # 2. Buscar clips reales en Pixabay
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -79,7 +83,7 @@ async def crear_video(req: VideoRequest):
             with open(raw_clip, "wb") as f:
                 f.write(requests.get(v_url).content)
             subprocess.run([
-                "ffmpeg", "-y", "-threads", "1", "-t", "3.2", "-i", raw_clip,
+                "ffmpeg", "-y", "-threads", "1", "-t", "3.0", "-i", raw_clip,
                 "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24",
                 "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", norm_clip
             ], check=True)
@@ -91,14 +95,14 @@ async def crear_video(req: VideoRequest):
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 3. Subtitulos dinámicos de 3 palabras en mayúsculas con borde negro
+        # 3. Subtitulos blancos abajo en bloques de 3 palabras
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path
         ]
         if has_subs:
-            vf_subs = f"subtitles={srt_path}:force_style='Alignment=2,MarginV=65,Fontsize=16,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1'"
+            vf_subs = f"subtitles={srt_path}:force_style='Alignment=2,MarginV=65,Fontsize=17,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1'"
             cmd.extend(["-vf", vf_subs])
         
         cmd.extend([
