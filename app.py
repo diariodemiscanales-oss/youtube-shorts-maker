@@ -1,4 +1,4 @@
-import os, uuid, subprocess, requests, edge_tts
+import os, uuid, subprocess, requests, edge_tts, re
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -10,6 +10,12 @@ class VideoRequest(BaseModel):
     keywords: str
     pixabay_key: str
     voz: str = "es-MX-JorgeNeural"
+
+def format_srt_time(ms):
+    s, ms = divmod(int(ms), 1000)
+    m, s = divmod(s, 60)
+    h, m = divmod(m, 60)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 @app.get("/")
 def home():
@@ -25,37 +31,47 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Voz mas natural + subtitulos sincronizados
+        # 1. Generar voz natural y capturar tiempos palabra por palabra
         communicate = edge_tts.Communicate(req.texto, req.voz, rate="+12%")
-        submaker = edge_tts.SubMaker()
+        words = []
         with open(audio_path, "wb") as audio_file:
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
                     audio_file.write(chunk["data"])
-                elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
-                    submaker.feed(chunk)
+                elif chunk["type"] == "WordBoundary":
+                    start_ms = chunk["offset"] / 10000
+                    dur_ms = chunk["duration"] / 10000
+                    words.append((start_ms, start_ms + dur_ms, chunk["text"]))
 
-        srt_content = submaker.get_srt() if hasattr(submaker, "get_srt") else str(submaker)
-        has_subs = bool(srt_content and srt_content.strip())
-        if has_subs:
+        # Agrupar subtítulos en bloques dinámicos de máximo 3 palabras
+        has_subs = False
+        if words:
+            has_subs = True
             with open(srt_path, "w", encoding="utf-8") as srt_file:
-                srt_file.write(srt_content)
+                idx_sub = 1
+                for i in range(0, len(words), 3):
+                    group = words[i:i+3]
+                    t_start = format_srt_time(group[0][0])
+                    t_end = format_srt_time(group[-1][1] + 150)
+                    text_chunk = " ".join(w[2] for w in group).upper()
+                    srt_file.write(f"{idx_sub}\n{t_start} --> {t_end}\n{text_chunk}\n\n")
+                    idx_sub += 1
 
-        # 2. Buscar clips populares y coherentes en Pixabay
+        # 2. Buscar hasta 10 clips reales y relevantes en Pixabay (filtrando resultados no deseados)
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
         
-        r = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query, "order": "popular", "per_page": 4}, headers=headers)
+        r = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query, "video_type": "film", "per_page": 12}, headers=headers)
         res = r.json() if r.status_code == 200 else {}
-        hits = res.get("hits", [])
+        hits = [h for h in res.get("hits", []) if "car" not in h.get("tags", "").lower() and "rally" not in h.get("tags", "").lower()]
 
-        if not hits:
-            r_fb = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": "nature earth", "order": "popular", "per_page": 4}, headers=headers)
+        if len(hits) < 4:
+            r_fb = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query.split()[0], "video_type": "film", "per_page": 10}, headers=headers)
             res_fb = r_fb.json() if r_fb.status_code == 200 else {}
-            hits = res_fb.get("hits", [])
+            hits.extend(res_fb.get("hits", []))
 
-        for idx, hit in enumerate(hits[:4]):
+        for idx, hit in enumerate(hits[:9]):
             videos = hit["videos"]
             v_url = videos.get("tiny", {}).get("url") or videos.get("small", {}).get("url")
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
@@ -63,7 +79,7 @@ async def crear_video(req: VideoRequest):
             with open(raw_clip, "wb") as f:
                 f.write(requests.get(v_url).content)
             subprocess.run([
-                "ffmpeg", "-y", "-threads", "1", "-t", "4", "-i", raw_clip,
+                "ffmpeg", "-y", "-threads", "1", "-t", "3.2", "-i", raw_clip,
                 "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24",
                 "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", norm_clip
             ], check=True)
@@ -71,18 +87,18 @@ async def crear_video(req: VideoRequest):
             clip_paths.append(norm_clip)
 
         with open(list_path, "w") as f:
-            for _ in range(4):
+            for _ in range(2):
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 3. Subtitulos blancos abajo, limpios y legibles
+        # 3. Subtitulos dinámicos de 3 palabras en mayúsculas con borde negro
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path
         ]
         if has_subs:
-            vf_subs = f"subtitles={srt_path}:force_style='Alignment=2,MarginV=55,Fontsize=13,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1'"
+            vf_subs = f"subtitles={srt_path}:force_style='Alignment=2,MarginV=65,Fontsize=16,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1'"
             cmd.extend(["-vf", vf_subs])
         
         cmd.extend([
