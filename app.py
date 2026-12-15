@@ -1,4 +1,4 @@
-import os, uuid, subprocess, requests, edge_tts
+import os, uuid, subprocess, requests, edge_tts, re
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -32,9 +32,9 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Voz expresiva + tiempos ponderados por longitud de palabra
+        # 1. Voz expresiva + tiempos por frase
         communicate = edge_tts.Communicate(req.texto, req.voz, rate="+15%")
-        word_timings = []
+        sentence_chunks = []
         with open(audio_path, "wb") as audio_file:
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
@@ -42,18 +42,11 @@ async def crear_video(req: VideoRequest):
                 elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
                     start_ms = chunk["offset"] / 10000
                     dur_ms = chunk["duration"] / 10000
-                    chunk_words = chunk["text"].split()
-                    if chunk_words:
-                        total_chars = sum(len(w) + 2 for w in chunk_words)
-                        curr = start_ms
-                        for w in chunk_words:
-                            w_dur = dur_ms * ((len(w) + 2) / total_chars)
-                            word_timings.append((curr, curr + w_dur, w))
-                            curr += w_dur
+                    sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
 
-        # 2. Subtitulos ASS dinamicos (pequenos, abajo, 2-3 palabras con animacion pop)
+        # 2. Subtitulos ASS respetando pausas de puntos y comas (sin mezclar frases)
         has_subs = False
-        if word_timings:
+        if sentence_chunks:
             has_subs = True
             ass_header = """[Script Info]
 ScriptType: v4.00+
@@ -62,22 +55,38 @@ PlayResY: 960
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,28,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1,2,30,30,110,1
+Style: Default,Arial,27,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1,2,30,30,115,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
             with open(ass_path, "w", encoding="utf-8") as f:
                 f.write(ass_header)
-                for i in range(0, len(word_timings), 3):
-                    group = word_timings[i:i+3]
-                    t_start = format_ass_time(group[0][0])
-                    t_end = format_ass_time(group[-1][1])
-                    text_chunk = " ".join(w[2] for w in group).upper()
-                    anim = r"{\fscx85\fscy85\t(0,80,\fscx100\fscy100)}" + text_chunk
-                    f.write(f"Dialogue: 0,{t_start},{t_end},Default,,0,0,0,,{anim}\n")
+                for s_start, s_dur, s_text in sentence_chunks:
+                    # Dividir primero por signos de puntuacion para no mezclar ideas
+                    clauses = [c.strip() for c in re.split(r'[.,;:!?¿¡]+', s_text) if c.strip()]
+                    if not clauses:
+                        continue
+                    total_chars = sum(len(c) + 3 for c in clauses)
+                    curr = s_start
+                    for clause in clauses:
+                        c_dur = s_dur * ((len(clause) + 3) / total_chars)
+                        words = clause.split()
+                        # Agrupar en bloques de maximo 3 palabras dentro de la misma clausula
+                        groups = [words[i:i+3] for i in range(0, len(words), 3)]
+                        g_chars = sum(sum(len(w) for w in g) + 1 for g in groups)
+                        g_curr = curr
+                        for g in groups:
+                            g_dur = c_dur * ((sum(len(w) for w in g) + 1) / g_chars)
+                            t_start = format_ass_time(g_curr)
+                            t_end = format_ass_time(g_curr + g_dur)
+                            text_chunk = " ".join(g).upper()
+                            anim = r"{\fscx88\fscy88\t(0,75,\fscx100\fscy100)}" + text_chunk
+                            f.write(f"Dialogue: 0,{t_start},{t_end},Default,,0,0,0,,{anim}\n")
+                            g_curr += g_dur
+                        curr += c_dur
 
-        # 3. Buscar hasta 9 clips reales en Pixabay con micro-movimiento continuo
+        # 3. Buscar clips reales en Pixabay
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -111,14 +120,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 4. Ensamblar video + voz + ambiente sonoro sutil integrado + subtitulos animados
+        # 4. Ensamblar video + voz + pad musical armonico de fondo + subtitulos limpios
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path,
-            "-f", "lavfi", "-i", "anoisesrc=color=brown:amplitude=0.012"
+            "-f", "lavfi", "-i", "aevalsrc=0.04*sin(2*PI*110*t)+0.03*sin(2*PI*164.81*t)+0.02*sin(2*PI*196*t)*(0.6+0.4*sin(2*PI*0.25*t)):s=44100"
         ]
-        filter_complex = "[1:a]volume=1.0[voice];[2:a]lowpass=f=220[amb];[voice][amb]amix=inputs=2:duration=first[aout]"
+        filter_complex = "[1:a]volume=1.0[voice];[2:a]lowpass=f=400,volume=0.35[pad];[voice][pad]amix=inputs=2:duration=first[aout]"
         if has_subs:
             filter_complex += f";[0:v]ass={ass_path}[vout]"
             cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
