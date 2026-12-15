@@ -25,7 +25,7 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Generar voz neuronal + subtitulos (compatible con versiones nuevas de edge-tts)
+        # 1. Generar voz neuronal + subtitulos
         communicate = edge_tts.Communicate(req.texto, req.voz, rate="+10%")
         submaker = edge_tts.SubMaker()
         with open(audio_path, "wb") as audio_file:
@@ -41,33 +41,33 @@ async def crear_video(req: VideoRequest):
             with open(srt_path, "w", encoding="utf-8") as srt_file:
                 srt_file.write(srt_content)
 
-        # 2. Buscar hasta 5 videos distintos en Pixabay
+        # 2. Buscar 4 videos ligeros en Pixabay
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
         
-        r = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query, "per_page": 5}, headers=headers)
+        r = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query, "per_page": 4}, headers=headers)
         res = r.json() if r.status_code == 200 else {}
         hits = res.get("hits", [])
 
         if not hits:
-            r_fb = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": "dramatic nature", "per_page": 5}, headers=headers)
+            r_fb = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": "dramatic nature", "per_page": 4}, headers=headers)
             res_fb = r_fb.json() if r_fb.status_code == 200 else {}
             hits = res_fb.get("hits", [])
 
-        # Cortar cada clip a 3.5 segundos para doble dinamismo en 9:16
-        for idx, hit in enumerate(hits[:5]):
+        for idx, hit in enumerate(hits[:4]):
             videos = hit["videos"]
-            v_url = videos.get("medium", {}).get("url") or videos.get("small", {}).get("url")
+            v_url = videos.get("tiny", {}).get("url") or videos.get("small", {}).get("url")
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
             norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
             with open(raw_clip, "wb") as f:
                 f.write(requests.get(v_url).content)
             subprocess.run([
-                "ffmpeg", "-y", "-t", "3.5", "-i", raw_clip,
-                "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30",
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", norm_clip
+                "ffmpeg", "-y", "-threads", "1", "-t", "3.5", "-i", raw_clip,
+                "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", norm_clip
             ], check=True)
+            os.remove(raw_clip)
             clip_paths.append(norm_clip)
 
         with open(list_path, "w") as f:
@@ -75,18 +75,18 @@ async def crear_video(req: VideoRequest):
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 3. Unir clips + audio + quemar subtitulos si existen
+        # 3. Unir clips + audio + subtitulos con bajo consumo de RAM (-threads 1)
         cmd = [
-            "ffmpeg", "-y",
+            "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path
         ]
         if has_subs:
-            vf_subs = f"subtitles={srt_path}:force_style='Alignment=10,Fontsize=18,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1'"
+            vf_subs = f"subtitles={srt_path}:force_style='Alignment=10,Fontsize=15,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1'"
             cmd.extend(["-vf", vf_subs])
         
         cmd.extend([
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
             "-c:a", "aac", "-b:a", "128k",
             "-shortest", out_path
         ])
