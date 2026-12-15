@@ -46,18 +46,18 @@ async def crear_video(req: VideoRequest):
                     dur_ms = chunk["duration"] / 10000
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
 
-        # 2. Subtitulos ASS modernos
+        # 2. Subtitulos ASS modernos con tipografia Montserrat
         has_subs = False
         if sentence_chunks:
             has_subs = True
             ass_header = """[Script Info]
 ScriptType: v4.00+
-PlayResX: 720
-PlayResY: 1280
+PlayResX: 540
+PlayResY: 960
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Montserrat,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.5,0,1,3.5,1,2,40,40,150,1
+Style: Default,Montserrat,28,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.2,0,1,2.8,1,2,30,30,115,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -88,42 +88,36 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         # 3. Pista de fondo ambiental mezclada por separado
         subprocess.run([
-            "ffmpeg", "-y", "-f", "lavfi", "-t", "60",
+            "ffmpeg", "-y", "-threads", "1", "-f", "lavfi", "-t", "55",
             "-i", "sine=frequency=220:sample_rate=44100",
             "-af", "tremolo=f=0.6:d=0.7,lowpass=f=450,volume=0.12",
             bgm_path
         ], check=True)
 
         subprocess.run([
-            "ffmpeg", "-y", "-i", raw_audio, "-i", bgm_path,
+            "ffmpeg", "-y", "-threads", "1", "-i", raw_audio, "-i", bgm_path,
             "-filter_complex", "[0:a]volume=1.2[v];[1:a]volume=1.0[m];[v][m]amix=inputs=2:duration=first",
             "-c:a", "libmp3lame", "-b:a", "128k", final_audio
         ], check=True)
+        os.remove(bgm_path)
 
-        # 4. Buscar clips HD en Pixabay con multiples respaldos
+        # 4. Buscar 6 clips ligeros en Pixabay para mantener la RAM bajo control
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
         hits = []
-        last_status = 0
-        last_text = ""
 
-        for q_try in [query, query.split()[0] if query else "nature", "nature", "sky"]:
+        for q_try in [query, query.split()[0] if query else "nature", "nature"]:
             if len(hits) >= 6:
                 break
-            r = requests.get(api_endpoint, params={"key": req.pixabay_key.strip(), "q": q_try, "per_page": 10}, headers=headers)
-            last_status = r.status_code
-            last_text = r.text[:150]
+            r = requests.get(api_endpoint, params={"key": req.pixabay_key.strip(), "q": q_try, "per_page": 8}, headers=headers)
             if r.status_code == 200:
                 new_hits = [h for h in r.json().get("hits", []) if "car" not in h.get("tags", "").lower() and "rally" not in h.get("tags", "").lower()]
                 hits.extend(new_hits)
 
-        if not hits:
-            raise Exception(f"Pixabay devolvio 0 videos (Status {last_status}): {last_text}")
-
-        for idx, hit in enumerate(hits[:8]):
+        for idx, hit in enumerate(hits[:6]):
             videos = hit["videos"]
-            v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url") or videos.get("tiny", {}).get("url")
+            v_url = videos.get("tiny", {}).get("url") or videos.get("small", {}).get("url")
             if not v_url:
                 continue
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
@@ -135,14 +129,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f.write(r_vid.content)
             subprocess.run([
                 "ffmpeg", "-y", "-threads", "1", "-t", "3.5", "-i", raw_clip,
-                "-vf", "scale=760:1352:force_original_aspect_ratio=increase,crop=720:1280:x='(iw-720)/2+sin(t)*10':y='(ih-1280)/2',fps=24",
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", norm_clip
+                "-vf", "scale=570:1014:force_original_aspect_ratio=increase,crop=540:960:x='(iw-540)/2+sin(t)*8':y='(ih-960)/2',fps=24",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", norm_clip
             ], check=True)
             os.remove(raw_clip)
             clip_paths.append(norm_clip)
-
-        if not clip_paths:
-            raise Exception("No se pudo descargar ningun clip valido de Pixabay")
 
         with open(list_path, "w") as f:
             for _ in range(3):
@@ -159,7 +150,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if has_subs:
                 cmd.extend(["-vf", f"ass='{ass_path}'"])
             cmd.extend([
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
                 "-c:a", "aac", "-b:a", "128k",
                 "-shortest", out_path
             ])
@@ -169,7 +160,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 "ffmpeg", "-y", "-threads", "1",
                 "-f", "concat", "-safe", "0", "-i", list_path,
                 "-i", final_audio,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
                 "-c:a", "aac", "-b:a", "128k",
                 "-shortest", out_path
             ], check=True)
