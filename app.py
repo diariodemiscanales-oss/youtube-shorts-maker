@@ -85,11 +85,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             g_curr += g_dur
                         curr += c_dur
 
-        # 3. Crear pista de fondo ambiental finita de 45s (cero errores de duracion)
+        # 3. Crear pista de fondo ambiental de 60s
         subprocess.run([
-            "ffmpeg", "-y", "-f", "lavfi", "-t", "45",
-            "-i", "sine=frequency=196:sample_rate=44100",
-            "-af", "tremolo=f=0.5:d=0.7,lowpass=f=350,volume=0.06",
+            "ffmpeg", "-y", "-f", "lavfi", "-t", "60",
+            "-i", "sine=frequency=220:sample_rate=44100",
+            "-af", "tremolo=f=0.6:d=0.7,lowpass=f=400,volume=0.08",
             bgm_path
         ], check=True)
 
@@ -123,18 +123,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             clip_paths.append(norm_clip)
 
         with open(list_path, "w") as f:
-            for _ in range(2):
+            for _ in range(3):
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video HD + voz limpia + fondo ambiental finito
+        # 5. Ensamblar video HD + voz limpia + fondo ambiental (duration=shortest en amix)
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path,
             "-i", bgm_path
         ]
-        filter_complex = "[1:a]volume=1.15[v];[2:a]volume=1.0[m];[v][m]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+        filter_complex = "[1:a]volume=1.15[v];[2:a]volume=1.0[m];[v][m]amix=inputs=2:duration=shortest:dropout_transition=0[aout]"
         if has_subs:
             filter_complex += f";[0:v]ass={ass_path}[vout]"
             cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
