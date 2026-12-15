@@ -101,21 +101,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ], check=True)
         os.remove(bgm_path)
 
-        # 4. Buscar 6 clips ligeros en Pixabay para mantener la RAM bajo control
+        # 4. Buscar 5 clips ligeros en Pixabay y normalizar rapido
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
         hits = []
 
         for q_try in [query, query.split()[0] if query else "nature", "nature"]:
-            if len(hits) >= 6:
+            if len(hits) >= 5:
                 break
             r = requests.get(api_endpoint, params={"key": req.pixabay_key.strip(), "q": q_try, "per_page": 8}, headers=headers)
             if r.status_code == 200:
                 new_hits = [h for h in r.json().get("hits", []) if "car" not in h.get("tags", "").lower() and "rally" not in h.get("tags", "").lower()]
                 hits.extend(new_hits)
 
-        for idx, hit in enumerate(hits[:6]):
+        for idx, hit in enumerate(hits[:5]):
             videos = hit["videos"]
             v_url = videos.get("tiny", {}).get("url") or videos.get("small", {}).get("url")
             if not v_url:
@@ -129,8 +129,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f.write(r_vid.content)
             subprocess.run([
                 "ffmpeg", "-y", "-threads", "1", "-t", "3.5", "-i", raw_clip,
-                "-vf", "scale=570:1014:force_original_aspect_ratio=increase,crop=540:960:x='(iw-540)/2+sin(t)*8':y='(ih-960)/2',fps=24",
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", norm_clip
+                "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", norm_clip
             ], check=True)
             os.remove(raw_clip)
             clip_paths.append(norm_clip)
@@ -140,7 +140,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video final con subtítulos
+        # 5. Ensamblar video final con subtitulos Montserrat
         try:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
@@ -150,7 +150,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if has_subs:
                 cmd.extend(["-vf", f"ass='{ass_path}'"])
             cmd.extend([
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
                 "-c:a", "aac", "-b:a", "128k",
                 "-shortest", out_path
             ])
@@ -160,7 +160,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 "ffmpeg", "-y", "-threads", "1",
                 "-f", "concat", "-safe", "0", "-i", list_path,
                 "-i", final_audio,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
                 "-c:a", "aac", "-b:a", "128k",
                 "-shortest", out_path
             ], check=True)
