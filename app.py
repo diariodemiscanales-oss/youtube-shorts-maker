@@ -32,8 +32,8 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Voz natural sin cortes (rate +5%)
-        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+5%")
+        # 1. Voz limpia y natural sin cortes (rate +6%)
+        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+6%")
         sentence_chunks = []
         with open(audio_path, "wb") as audio_file:
             async for chunk in communicate.stream():
@@ -84,7 +84,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             g_curr += g_dur
                         curr += c_dur
 
-        # 3. Buscar clips HD (small = 720p nitido) en Pixabay
+        # 3. Buscar clips HD (720p nitido) en Pixabay
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -118,14 +118,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 4. Ensamblar video 720p nitido + voz limpia (normalize=0) + musica ambiental audible
+        # 4. Mezcla limpia sin microcortes + melodia de fondo audible
+        melody = "aevalsrc=0.05*sin(2*PI*261.63*t)*exp(-2*mod(t,0.5))+0.05*sin(2*PI*329.63*t)*exp(-2*mod(t+0.25,0.5))+0.04*sin(2*PI*392.00*t)*exp(-2*mod(t+0.125,0.5)):s=44100"
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path,
-            "-f", "lavfi", "-i", "aevalsrc=0.06*sin(2*PI*220*t)+0.05*sin(2*PI*261.63*t)+0.04*sin(2*PI*329.63*t)*(0.5+0.5*sin(2*PI*0.5*t)):s=44100"
+            "-f", "lavfi", "-i", melody
         ]
-        filter_complex = "[1:a]volume=1.1[voice];[2:a]lowpass=f=900,volume=0.22[pad];[voice][pad]amix=inputs=2:duration=first:normalize=0[aout]"
+        filter_complex = "[1:a]aresample=44100,aformat=channel_layouts=mono,volume=1.2[v];[2:a]aresample=44100,aformat=channel_layouts=mono,lowpass=f=1200,volume=0.35[m];[v][m]amerge=inputs=2,pan=mono|c0=c0+c1[aout]"
         if has_subs:
             filter_complex += f";[0:v]ass={ass_path}[vout]"
             cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
