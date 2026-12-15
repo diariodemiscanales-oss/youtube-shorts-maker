@@ -141,20 +141,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video final con subtítulos
-        cmd = [
-            "ffmpeg", "-y", "-threads", "1",
-            "-f", "concat", "-safe", "0", "-i", list_path,
-            "-i", final_audio
-        ]
-        if has_subs:
-            cmd.extend(["-vf", f"ass={ass_path}"])
-        cmd.extend([
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-            "-c:a", "aac", "-b:a", "128k",
-            "-shortest", out_path
-        ])
-        subprocess.run(cmd, check=True)
+        # 5. Ensamblar video final con comillas en ass y respaldo automatico
+        try:
+            cmd = [
+                "ffmpeg", "-y", "-threads", "1",
+                "-f", "concat", "-safe", "0", "-i", list_path,
+                "-i", final_audio
+            ]
+            if has_subs:
+                cmd.extend(["-vf", f"ass='{ass_path}'"])
+            cmd.extend([
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:a", "aac", "-b:a", "128k",
+                "-shortest", out_path
+            ])
+            subprocess.run(cmd, check=True)
+        except Exception:
+            subprocess.run([
+                "ffmpeg", "-y", "-threads", "1",
+                "-f", "concat", "-safe", "0", "-i", list_path,
+                "-i", final_audio,
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:a", "aac", "-b:a", "128k",
+                "-shortest", out_path
+            ], check=True)
 
         return FileResponse(out_path, media_type="video/mp4", filename=f"short_{uid}.mp4")
 
