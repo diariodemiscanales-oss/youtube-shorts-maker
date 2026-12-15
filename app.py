@@ -27,7 +27,6 @@ async def crear_video(req: VideoRequest):
     uid = str(uuid.uuid4())[:8]
     audio_path = f"/tmp/audio_{uid}.mp3"
     ass_path = f"/tmp/subs_{uid}.ass"
-    bgm_path = f"/tmp/bgm_{uid}.mp3"
     list_path = f"/tmp/list_{uid}.txt"
     out_path = f"/tmp/out_{uid}.mp4"
     clip_paths = []
@@ -78,19 +77,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     anim = r"{\fscx85\fscy85\t(0,80,\fscx100\fscy100)}" + text_chunk
                     f.write(f"Dialogue: 0,{t_start},{t_end},Default,,0,0,0,,{anim}\n")
 
-        # 3. Musica ambiental suave libre de derechos
-        has_bgm = False
-        try:
-            bgm_url = "https://wikimedia.org"
-            r_bgm = requests.get(bgm_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-            if r_bgm.status_code == 200 and len(r_bgm.content) > 10000:
-                with open(bgm_path, "wb") as f:
-                    f.write(r_bgm.content)
-                has_bgm = True
-        except Exception:
-            has_bgm = False
-
-        # 4. Buscar hasta 9 clips reales en Pixabay con micro-movimiento continuo
+        # 3. Buscar hasta 9 clips reales en Pixabay con micro-movimiento continuo
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -124,23 +111,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video + voz + musica bajita + subtitulos animados
+        # 4. Ensamblar video + voz + ambiente sonoro sutil integrado + subtitulos animados
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
-            "-i", audio_path
+            "-i", audio_path,
+            "-f", "lavfi", "-i", "anoisesrc=color=brown:amplitude=0.012"
         ]
-        if has_bgm:
-            cmd.extend(["-stream_loop", "-1", "-i", bgm_path])
-            filter_complex = "[1:a]volume=1.0[voice];[2:a]volume=0.10[music];[voice][music]amix=inputs=2:duration=first[aout]"
-            if has_subs:
-                filter_complex += f";[0:v]ass={ass_path}[vout]"
-                cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
-            else:
-                cmd.extend(["-filter_complex", filter_complex, "-map", "0:v", "-map", "[aout]"])
+        filter_complex = "[1:a]volume=1.0[voice];[2:a]lowpass=f=220[amb];[voice][amb]amix=inputs=2:duration=first[aout]"
+        if has_subs:
+            filter_complex += f";[0:v]ass={ass_path}[vout]"
+            cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
         else:
-            if has_subs:
-                cmd.extend(["-vf", f"ass={ass_path}"])
+            cmd.extend(["-filter_complex", filter_complex, "-map", "0:v", "-map", "[aout]"])
 
         cmd.extend([
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
