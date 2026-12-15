@@ -26,6 +26,7 @@ def home():
 async def crear_video(req: VideoRequest):
     uid = str(uuid.uuid4())[:8]
     audio_path = f"/tmp/audio_{uid}.mp3"
+    bgm_path = f"/tmp/bgm_{uid}.wav"
     ass_path = f"/tmp/subs_{uid}.ass"
     list_path = f"/tmp/list_{uid}.txt"
     out_path = f"/tmp/out_{uid}.mp4"
@@ -84,7 +85,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             g_curr += g_dur
                         curr += c_dur
 
-        # 3. Buscar clips HD (720p nitido) en Pixabay
+        # 3. Crear pista de fondo ambiental finita de 45s (cero errores de duracion)
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi", "-t", "45",
+            "-i", "sine=frequency=196:sample_rate=44100",
+            "-af", "tremolo=f=0.5:d=0.7,lowpass=f=350,volume=0.06",
+            bgm_path
+        ], check=True)
+
+        # 4. Buscar clips HD (720p nitido) en Pixabay
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -118,15 +127,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 4. Acorde ambiental suave nativo (sine) + voz nitida sin microcortes
+        # 5. Ensamblar video HD + voz limpia + fondo ambiental finito
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path,
-            "-f", "lavfi", "-i", "sine=frequency=174:sample_rate=44100",
-            "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=44100"
+            "-i", bgm_path
         ]
-        filter_complex = "[1:a]aresample=44100,aformat=channel_layouts=mono[v];[2:a][3:a]amix=inputs=2:duration=first,aresample=44100,aformat=channel_layouts=mono,tremolo=f=0.4:d=0.6,volume=0.035[m];[v][m]amerge=inputs=2,pan=1c|c0=0.95*c0+0.95*c1[aout]"
+        filter_complex = "[1:a]volume=1.15[v];[2:a]volume=1.0[m];[v][m]amix=inputs=2:duration=first:dropout_transition=0[aout]"
         if has_subs:
             filter_complex += f";[0:v]ass={ass_path}[vout]"
             cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
