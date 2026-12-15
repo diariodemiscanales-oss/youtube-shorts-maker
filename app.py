@@ -29,14 +29,21 @@ async def crear_video(req: VideoRequest):
         await communicate.save(audio_path)
 
         # 2. Buscar hasta 4 videos distintos en Pixabay
-        query = req.keywords.strip().replace(" ", "+")
-        base_url = "https://pixabay.com"
-        res = requests.get(base_url, params={"key": req.pixabay_key, "q": query, "per_page": 4}).json()
+        query = req.keywords.strip()
+        api_endpoint = "https://pixabay.com" + "/api/videos/"
+        headers = {"User-Agent": "Mozilla/5.0"}
+        
+        r = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query, "per_page": 4}, headers=headers)
+        res = r.json() if r.status_code == 200 else {}
         hits = res.get("hits", [])
 
         if not hits:
-            res_fb = requests.get(base_url, params={"key": req.pixabay_key, "q": "abstract nature", "per_page": 4}).json()
+            r_fb = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": "abstract nature", "per_page": 4}, headers=headers)
+            res_fb = r_fb.json() if r_fb.status_code == 200 else {}
             hits = res_fb.get("hits", [])
+
+        if not hits:
+            raise Exception(f"Pixabay no devolvio resultados (Status {r.status_code}): {r.text[:150]}")
 
         # Descargar y recortar cada clip a 7 segundos en vertical (9:16)
         for idx, hit in enumerate(hits[:4]):
