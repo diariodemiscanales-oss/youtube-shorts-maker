@@ -25,8 +25,9 @@ def home():
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest):
     uid = str(uuid.uuid4())[:8]
-    audio_path = f"/tmp/audio_{uid}.mp3"
+    raw_audio = f"/tmp/raw_audio_{uid}.mp3"
     bgm_path = f"/tmp/bgm_{uid}.wav"
+    final_audio = f"/tmp/final_audio_{uid}.mp3"
     ass_path = f"/tmp/subs_{uid}.ass"
     list_path = f"/tmp/list_{uid}.txt"
     out_path = f"/tmp/out_{uid}.mp4"
@@ -36,7 +37,7 @@ async def crear_video(req: VideoRequest):
         # 1. Voz limpia y natural sin cortes (rate +6%)
         communicate = edge_tts.Communicate(req.texto, req.voz, rate="+6%")
         sentence_chunks = []
-        with open(audio_path, "wb") as audio_file:
+        with open(raw_audio, "wb") as audio_file:
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
                     audio_file.write(chunk["data"])
@@ -45,7 +46,7 @@ async def crear_video(req: VideoRequest):
                     dur_ms = chunk["duration"] / 10000
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
 
-        # 2. Subtitulos ASS respetando pausas de puntos y comas
+        # 2. Subtitulos ASS modernos con tipografia Montserrat estilo CapCut
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -56,7 +57,7 @@ PlayResY: 1280
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,150,1
+Style: Default,Montserrat,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.5,0,1,3.5,1,2,40,40,150,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -85,12 +86,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             g_curr += g_dur
                         curr += c_dur
 
-        # 3. Crear pista de fondo ambiental de 60s
+        # 3. Crear pista de fondo ambiental y mezclarla con la voz por separado (cero cortes)
         subprocess.run([
             "ffmpeg", "-y", "-f", "lavfi", "-t", "60",
             "-i", "sine=frequency=220:sample_rate=44100",
-            "-af", "tremolo=f=0.6:d=0.7,lowpass=f=400,volume=0.08",
+            "-af", "tremolo=f=0.6:d=0.7,lowpass=f=450,volume=0.12",
             bgm_path
+        ], check=True)
+
+        subprocess.run([
+            "ffmpeg", "-y", "-i", raw_audio, "-i", bgm_path,
+            "-filter_complex", "[0:a]volume=1.2[v];[1:a]volume=1.0[m];[v][m]amix=inputs=2:duration=first",
+            "-c:a", "libmp3lame", "-b:a", "128k", final_audio
         ], check=True)
 
         # 4. Buscar clips HD (720p nitido) en Pixabay
@@ -127,19 +134,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video HD + voz limpia + fondo ambiental
+        # 5. Ensamblar video HD + audio ya mezclado + subtitulos Montserrat
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
-            "-i", audio_path,
-            "-i", bgm_path
+            "-i", final_audio
         ]
-        filter_complex = "[1:a]volume=1.15[v];[2:a]volume=1.0[m];[v][m]amix=inputs=2:duration=shortest[aout]"
         if has_subs:
-            filter_complex += f";[0:v]ass={ass_path}[vout]"
-            cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
-        else:
-            cmd.extend(["-filter_complex", filter_complex, "-map", "0:v", "-map", "[aout]"])
+            cmd.extend(["-vf", f"ass={ass_path}"])
 
         cmd.extend([
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
