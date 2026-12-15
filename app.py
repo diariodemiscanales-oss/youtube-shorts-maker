@@ -52,12 +52,12 @@ async def crear_video(req: VideoRequest):
             has_subs = True
             ass_header = """[Script Info]
 ScriptType: v4.00+
-PlayResX: 720
-PlayResY: 1280
+PlayResX: 576
+PlayResY: 1024
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Montserrat,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.2,0,1,3.2,1,2,40,40,150,1
+Style: Default,Montserrat,30,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.2,0,1,2.8,1,2,30,30,120,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -86,7 +86,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             g_curr += g_dur
                         curr += c_dur
 
-        # 3. Melodia ambiental audible en altavoces de celular (440Hz/554Hz/659Hz)
+        # 3. Melodia ambiental audible en altavoces de celular
         subprocess.run([
             "ffmpeg", "-y", "-threads", "1", "-f", "lavfi", "-t", "55",
             "-i", "sine=frequency=440:sample_rate=44100",
@@ -101,7 +101,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ], check=True)
         os.remove(bgm_path)
 
-        # 4. Buscar 9 clips HD distintos (small = 720p nitido) sin repetir tomas
+        # 4. Buscar 7 clips distintos en Pixabay calibrados a 576x1024 (cero errores RAM)
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -109,18 +109,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         seen_ids = set()
 
         for q_try in [query, query.split()[0] if query else "nature", "nature"]:
-            if len(hits) >= 9:
+            if len(hits) >= 7:
                 break
-            r = requests.get(api_endpoint, params={"key": req.pixabay_key.strip(), "q": q_try, "per_page": 12}, headers=headers)
+            r = requests.get(api_endpoint, params={"key": req.pixabay_key.strip(), "q": q_try, "per_page": 10}, headers=headers)
             if r.status_code == 200:
                 for h in r.json().get("hits", []):
                     if h["id"] not in seen_ids and "car" not in h.get("tags", "").lower():
                         seen_ids.add(h["id"])
                         hits.append(h)
 
-        for idx, hit in enumerate(hits[:9]):
+        for idx, hit in enumerate(hits[:7]):
             videos = hit["videos"]
-            v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url") or videos.get("tiny", {}).get("url")
+            v_url = videos.get("small", {}).get("url") or videos.get("tiny", {}).get("url")
             if not v_url:
                 continue
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
@@ -132,8 +132,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 f.write(r_vid.content)
             subprocess.run([
                 "ffmpeg", "-y", "-threads", "1", "-t", "3.5", "-i", raw_clip,
-                "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=24",
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", norm_clip
+                "-vf", "scale=576:1024:force_original_aspect_ratio=increase,crop=576:1024,fps=24",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", norm_clip
             ], check=True)
             os.remove(raw_clip)
             clip_paths.append(norm_clip)
@@ -143,7 +143,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video 720p HD con subtitulos Montserrat
+        # 5. Ensamblar video final con subtitulos Montserrat
         try:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
@@ -153,7 +153,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if has_subs:
                 cmd.extend(["-vf", f"ass='{ass_path}'"])
             cmd.extend([
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
                 "-c:a", "aac", "-b:a", "128k",
                 "-shortest", out_path
             ])
@@ -163,7 +163,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 "ffmpeg", "-y", "-threads", "1",
                 "-f", "concat", "-safe", "0", "-i", list_path,
                 "-i", final_audio,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
                 "-c:a", "aac", "-b:a", "128k",
                 "-shortest", out_path
             ], check=True)
