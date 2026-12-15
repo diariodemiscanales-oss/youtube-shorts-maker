@@ -25,18 +25,21 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Generar voz neuronal + archivo de subtitulos sincronizados gratis
+        # 1. Generar voz neuronal + subtitulos (compatible con versiones nuevas de edge-tts)
         communicate = edge_tts.Communicate(req.texto, req.voz, rate="+10%")
         submaker = edge_tts.SubMaker()
         with open(audio_path, "wb") as audio_file:
             async for chunk in communicate.stream():
                 if chunk["type"] == "audio":
                     audio_file.write(chunk["data"])
-                elif chunk["type"] == "WordBoundary":
+                elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
                     submaker.feed(chunk)
 
-        with open(srt_path, "w", encoding="utf-8") as srt_file:
-            srt_file.write(submaker.get_srt())
+        srt_content = submaker.get_srt() if hasattr(submaker, "get_srt") else str(submaker)
+        has_subs = bool(srt_content and srt_content.strip())
+        if has_subs:
+            with open(srt_path, "w", encoding="utf-8") as srt_file:
+                srt_file.write(srt_content)
 
         # 2. Buscar hasta 5 videos distintos en Pixabay
         query = req.keywords.strip()
@@ -72,17 +75,21 @@ async def crear_video(req: VideoRequest):
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 3. Unir clips + audio + quemar subtitulos grandes centrados
-        vf_subs = f"subtitles={srt_path}:force_style='Alignment=10,Fontsize=18,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1'"
+        # 3. Unir clips + audio + quemar subtitulos si existen
         cmd = [
             "ffmpeg", "-y",
             "-f", "concat", "-safe", "0", "-i", list_path,
-            "-i", audio_path,
-            "-vf", vf_subs,
+            "-i", audio_path
+        ]
+        if has_subs:
+            vf_subs = f"subtitles={srt_path}:force_style='Alignment=10,Fontsize=18,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1'"
+            cmd.extend(["-vf", vf_subs])
+        
+        cmd.extend([
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
             "-c:a", "aac", "-b:a", "128k",
             "-shortest", out_path
-        ]
+        ])
         subprocess.run(cmd, check=True)
 
         return FileResponse(out_path, media_type="video/mp4", filename=f"short_{uid}.mp4")
