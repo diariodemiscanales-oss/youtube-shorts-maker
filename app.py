@@ -118,15 +118,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 4. Mezcla limpia con pan=1c + melodia de fondo audible
-        melody = "aevalsrc=0.05*sin(2*PI*261.63*t)*exp(-2*mod(t,0.5))+0.05*sin(2*PI*329.63*t)*exp(-2*mod(t+0.25,0.5))+0.04*sin(2*PI*392.00*t)*exp(-2*mod(t+0.125,0.5)):s=44100"
+        # 4. Acorde ambiental suave nativo (sine) + voz nitida sin microcortes
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path,
-            "-f", "lavfi", "-i", melody
+            "-f", "lavfi", "-i", "sine=frequency=174:sample_rate=44100",
+            "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=44100"
         ]
-        filter_complex = "[1:a]aresample=44100,aformat=channel_layouts=mono[v];[2:a]aresample=44100,aformat=channel_layouts=mono,lowpass=f=1200[m];[v][m]amerge=inputs=2,pan=1c|c0=0.95*c0+0.35*c1[aout]"
+        filter_complex = "[1:a]aresample=44100,aformat=channel_layouts=mono[v];[2:a][3:a]amix=inputs=2:duration=first,aresample=44100,aformat=channel_layouts=mono,tremolo=f=0.4:d=0.6,volume=0.035[m];[v][m]amerge=inputs=2,pan=1c|c0=0.95*c0+0.95*c1[aout]"
         if has_subs:
             filter_complex += f";[0:v]ass={ass_path}[vout]"
             cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
