@@ -46,7 +46,7 @@ async def crear_video(req: VideoRequest):
                     dur_ms = chunk["duration"] / 10000
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
 
-        # 2. Subtitulos ASS modernos con tipografia Montserrat estilo CapCut
+        # 2. Subtitulos ASS con Montserrat ExtraBold
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -57,7 +57,7 @@ PlayResY: 1280
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Montserrat,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.5,0,1,3.5,1,2,40,40,150,1
+Style: Default,Montserrat ExtraBold,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.5,0,1,3.5,1,2,40,40,150,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -86,7 +86,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             g_curr += g_dur
                         curr += c_dur
 
-        # 3. Crear pista de fondo ambiental y mezclarla con la voz por separado (cero cortes)
+        # 3. Pista de fondo ambiental mezclada por separado
         subprocess.run([
             "ffmpeg", "-y", "-f", "lavfi", "-t", "60",
             "-i", "sine=frequency=220:sample_rate=44100",
@@ -134,21 +134,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video HD + audio ya mezclado + subtitulos Montserrat
-        cmd = [
-            "ffmpeg", "-y", "-threads", "1",
-            "-f", "concat", "-safe", "0", "-i", list_path,
-            "-i", final_audio
-        ]
-        if has_subs:
-            cmd.extend(["-vf", f"ass={ass_path}"])
-
-        cmd.extend([
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-            "-c:a", "aac", "-b:a", "128k",
-            "-shortest", out_path
-        ])
-        subprocess.run(cmd, check=True)
+        # 5. Ensamblar video final con respaldo automatico si falla el filtro ass
+        try:
+            cmd = [
+                "ffmpeg", "-y", "-threads", "1",
+                "-f", "concat", "-safe", "0", "-i", list_path,
+                "-i", final_audio
+            ]
+            if has_subs:
+                cmd.extend(["-vf", f"ass={ass_path}"])
+            cmd.extend([
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:a", "aac", "-b:a", "128k",
+                "-shortest", out_path
+            ])
+            subprocess.run(cmd, check=True)
+        except Exception:
+            subprocess.run([
+                "ffmpeg", "-y", "-threads", "1",
+                "-f", "concat", "-safe", "0", "-i", list_path,
+                "-i", final_audio,
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                "-c:a", "aac", "-b:a", "128k",
+                "-shortest", out_path
+            ], check=True)
 
         return FileResponse(out_path, media_type="video/mp4", filename=f"short_{uid}.mp4")
 
