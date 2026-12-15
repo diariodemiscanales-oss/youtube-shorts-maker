@@ -24,18 +24,18 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Generar voz neuronal gratis con Edge-TTS (un poco mas agil)
+        # 1. Generar voz neuronal gratis con Edge-TTS
         communicate = edge_tts.Communicate(req.texto, req.voz, rate="+6%")
         await communicate.save(audio_path)
 
-        # 2. Buscar hasta 4 videos distintos en Pixabay para que el Short sea dinamico
-        query = req.keywords.replace(" ", "+")
-        url_pix = f"https://pixabay.com{req.pixabay_key}&q={query}&per_page=4"
-        res = requests.get(url_pix).json()
+        # 2. Buscar hasta 4 videos distintos en Pixabay
+        query = req.keywords.strip().replace(" ", "+")
+        base_url = "https://pixabay.com"
+        res = requests.get(base_url, params={"key": req.pixabay_key, "q": query, "per_page": 4}).json()
         hits = res.get("hits", [])
 
         if not hits:
-            res_fb = requests.get(f"https://pixabay.com{req.pixabay_key}&q=abstract+nature&per_page=4").json()
+            res_fb = requests.get(base_url, params={"key": req.pixabay_key, "q": "abstract nature", "per_page": 4}).json()
             hits = res_fb.get("hits", [])
 
         # Descargar y recortar cada clip a 7 segundos en vertical (9:16)
