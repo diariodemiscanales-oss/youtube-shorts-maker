@@ -127,14 +127,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video HD + voz limpia + fondo ambiental (duration=shortest en amix)
+        # 5. Ensamblar video HD + voz limpia + fondo ambiental
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path,
             "-i", bgm_path
         ]
-        filter_complex = "[1:a]volume=1.15[v];[2:a]volume=1.0[m];[v][m]amix=inputs=2:duration=shortest:dropout_transition=0[aout]"
+        filter_complex = "[1:a]volume=1.15[v];[2:a]volume=1.0[m];[v][m]amix=inputs=2:duration=shortest[aout]"
         if has_subs:
             filter_complex += f";[0:v]ass={ass_path}[vout]"
             cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
