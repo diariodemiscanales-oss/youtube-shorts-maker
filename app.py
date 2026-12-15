@@ -32,8 +32,8 @@ async def crear_video(req: VideoRequest):
     clip_paths = []
 
     try:
-        # 1. Voz expresiva + tiempos por frase
-        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+15%")
+        # 1. Voz natural sin cortes (rate +5%)
+        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+5%")
         sentence_chunks = []
         with open(audio_path, "wb") as audio_file:
             async for chunk in communicate.stream():
@@ -44,18 +44,18 @@ async def crear_video(req: VideoRequest):
                     dur_ms = chunk["duration"] / 10000
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
 
-        # 2. Subtitulos ASS respetando pausas de puntos y comas (sin mezclar frases)
+        # 2. Subtitulos ASS respetando pausas de puntos y comas
         has_subs = False
         if sentence_chunks:
             has_subs = True
             ass_header = """[Script Info]
 ScriptType: v4.00+
-PlayResX: 540
-PlayResY: 960
+PlayResX: 720
+PlayResY: 1280
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,27,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1,2,30,30,115,1
+Style: Default,Arial,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,150,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -63,7 +63,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             with open(ass_path, "w", encoding="utf-8") as f:
                 f.write(ass_header)
                 for s_start, s_dur, s_text in sentence_chunks:
-                    # Dividir primero por signos de puntuacion para no mezclar ideas
                     clauses = [c.strip() for c in re.split(r'[.,;:!?¿¡]+', s_text) if c.strip()]
                     if not clauses:
                         continue
@@ -72,7 +71,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     for clause in clauses:
                         c_dur = s_dur * ((len(clause) + 3) / total_chars)
                         words = clause.split()
-                        # Agrupar en bloques de maximo 3 palabras dentro de la misma clausula
                         groups = [words[i:i+3] for i in range(0, len(words), 3)]
                         g_chars = sum(sum(len(w) for w in g) + 1 for g in groups)
                         g_curr = curr
@@ -86,7 +84,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             g_curr += g_dur
                         curr += c_dur
 
-        # 3. Buscar clips reales en Pixabay
+        # 3. Buscar clips HD (small = 720p nitido) en Pixabay
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -100,17 +98,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             res_fb = r_fb.json() if r_fb.status_code == 200 else {}
             hits.extend(res_fb.get("hits", []))
 
-        for idx, hit in enumerate(hits[:9]):
+        for idx, hit in enumerate(hits[:8]):
             videos = hit["videos"]
-            v_url = videos.get("tiny", {}).get("url") or videos.get("small", {}).get("url")
+            v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url") or videos.get("tiny", {}).get("url")
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
             norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
             with open(raw_clip, "wb") as f:
                 f.write(requests.get(v_url).content)
             subprocess.run([
-                "ffmpeg", "-y", "-threads", "1", "-t", "3.0", "-i", raw_clip,
-                "-vf", "scale=580:1032:force_original_aspect_ratio=increase,crop=540:960:x='(iw-540)/2+sin(t)*8':y='(ih-960)/2',fps=24",
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", norm_clip
+                "ffmpeg", "-y", "-threads", "1", "-t", "3.5", "-i", raw_clip,
+                "-vf", "scale=760:1352:force_original_aspect_ratio=increase,crop=720:1280:x='(iw-720)/2+sin(t)*10':y='(ih-1280)/2',fps=24",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", norm_clip
             ], check=True)
             os.remove(raw_clip)
             clip_paths.append(norm_clip)
@@ -120,14 +118,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 4. Ensamblar video + voz + pad musical armonico de fondo + subtitulos limpios
+        # 4. Ensamblar video 720p nitido + voz limpia (normalize=0) + musica ambiental audible
         cmd = [
             "ffmpeg", "-y", "-threads", "1",
             "-f", "concat", "-safe", "0", "-i", list_path,
             "-i", audio_path,
-            "-f", "lavfi", "-i", "aevalsrc=0.04*sin(2*PI*110*t)+0.03*sin(2*PI*164.81*t)+0.02*sin(2*PI*196*t)*(0.6+0.4*sin(2*PI*0.25*t)):s=44100"
+            "-f", "lavfi", "-i", "aevalsrc=0.06*sin(2*PI*220*t)+0.05*sin(2*PI*261.63*t)+0.04*sin(2*PI*329.63*t)*(0.5+0.5*sin(2*PI*0.5*t)):s=44100"
         ]
-        filter_complex = "[1:a]volume=1.0[voice];[2:a]lowpass=f=400,volume=0.35[pad];[voice][pad]amix=inputs=2:duration=first[aout]"
+        filter_complex = "[1:a]volume=1.1[voice];[2:a]lowpass=f=900,volume=0.22[pad];[voice][pad]amix=inputs=2:duration=first:normalize=0[aout]"
         if has_subs:
             filter_complex += f";[0:v]ass={ass_path}[vout]"
             cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
@@ -135,7 +133,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             cmd.extend(["-filter_complex", filter_complex, "-map", "0:v", "-map", "[aout]"])
 
         cmd.extend([
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
             "-c:a", "aac", "-b:a", "128k",
             "-shortest", out_path
         ])
