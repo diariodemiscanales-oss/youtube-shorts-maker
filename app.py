@@ -100,24 +100,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             "-c:a", "libmp3lame", "-b:a", "128k", final_audio
         ], check=True)
 
-        # 4. Buscar clips HD en Pixabay con triple respaldo garantizado
+        # 4. Buscar clips HD en Pixabay con multiples respaldos
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
-        
-        r = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query, "per_page": 12}, headers=headers)
-        res = r.json() if r.status_code == 200 else {}
-        hits = [h for h in res.get("hits", []) if "car" not in h.get("tags", "").lower() and "rally" not in h.get("tags", "").lower()]
+        hits = []
+        last_status = 0
+        last_text = ""
 
-        if len(hits) < 4 and query:
-            r_fb = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query.split()[0], "per_page": 10}, headers=headers)
-            res_fb = r_fb.json() if r_fb.status_code == 200 else {}
-            hits.extend(res_fb.get("hits", []))
+        for q_try in [query, query.split()[0] if query else "nature", "nature", "sky"]:
+            if len(hits) >= 6:
+                break
+            r = requests.get(api_endpoint, params={"key": req.pixabay_key.strip(), "q": q_try, "per_page": 10}, headers=headers)
+            last_status = r.status_code
+            last_text = r.text[:150]
+            if r.status_code == 200:
+                new_hits = [h for h in r.json().get("hits", []) if "car" not in h.get("tags", "").lower() and "rally" not in h.get("tags", "").lower()]
+                hits.extend(new_hits)
 
-        if len(hits) < 4:
-            r_fb2 = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": "nature landscape", "per_page": 10}, headers=headers)
-            res_fb2 = r_fb2.json() if r_fb2.status_code == 200 else {}
-            hits.extend(res_fb2.get("hits", []))
+        if not hits:
+            raise Exception(f"Pixabay devolvio 0 videos (Status {last_status}): {last_text}")
 
         for idx, hit in enumerate(hits[:8]):
             videos = hit["videos"]
@@ -126,8 +128,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 continue
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
             norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
+            r_vid = requests.get(v_url, headers=headers)
+            if r_vid.status_code != 200 or len(r_vid.content) < 5000:
+                continue
             with open(raw_clip, "wb") as f:
-                f.write(requests.get(v_url).content)
+                f.write(r_vid.content)
             subprocess.run([
                 "ffmpeg", "-y", "-threads", "1", "-t", "3.5", "-i", raw_clip,
                 "-vf", "scale=760:1352:force_original_aspect_ratio=increase,crop=720:1280:x='(iw-720)/2+sin(t)*10':y='(ih-1280)/2',fps=24",
@@ -136,12 +141,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             os.remove(raw_clip)
             clip_paths.append(norm_clip)
 
+        if not clip_paths:
+            raise Exception("No se pudo descargar ningun clip valido de Pixabay")
+
         with open(list_path, "w") as f:
             for _ in range(3):
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video final con comillas en ass y respaldo automatico
+        # 5. Ensamblar video final con subtítulos
         try:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
