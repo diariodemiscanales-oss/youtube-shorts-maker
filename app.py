@@ -46,7 +46,7 @@ async def crear_video(req: VideoRequest):
                     dur_ms = chunk["duration"] / 10000
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
 
-        # 2. Subtitulos ASS con Montserrat ExtraBold
+        # 2. Subtitulos ASS modernos
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -57,7 +57,7 @@ PlayResY: 1280
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Montserrat ExtraBold,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.5,0,1,3.5,1,2,40,40,150,1
+Style: Default,Montserrat,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,1.5,0,1,3.5,1,2,40,40,150,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -100,23 +100,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             "-c:a", "libmp3lame", "-b:a", "128k", final_audio
         ], check=True)
 
-        # 4. Buscar clips HD (720p nitido) en Pixabay
+        # 4. Buscar clips HD en Pixabay con triple respaldo garantizado
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {"User-Agent": "Mozilla/5.0"}
         
-        r = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query, "video_type": "film", "per_page": 12}, headers=headers)
+        r = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query, "per_page": 12}, headers=headers)
         res = r.json() if r.status_code == 200 else {}
         hits = [h for h in res.get("hits", []) if "car" not in h.get("tags", "").lower() and "rally" not in h.get("tags", "").lower()]
 
-        if len(hits) < 4:
-            r_fb = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query.split()[0], "video_type": "film", "per_page": 10}, headers=headers)
+        if len(hits) < 4 and query:
+            r_fb = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": query.split()[0], "per_page": 10}, headers=headers)
             res_fb = r_fb.json() if r_fb.status_code == 200 else {}
             hits.extend(res_fb.get("hits", []))
+
+        if len(hits) < 4:
+            r_fb2 = requests.get(api_endpoint, params={"key": req.pixabay_key, "q": "nature landscape", "per_page": 10}, headers=headers)
+            res_fb2 = r_fb2.json() if r_fb2.status_code == 200 else {}
+            hits.extend(res_fb2.get("hits", []))
 
         for idx, hit in enumerate(hits[:8]):
             videos = hit["videos"]
             v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url") or videos.get("tiny", {}).get("url")
+            if not v_url:
+                continue
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
             norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
             with open(raw_clip, "wb") as f:
@@ -134,30 +141,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in clip_paths:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video final con respaldo automatico si falla el filtro ass
-        try:
-            cmd = [
-                "ffmpeg", "-y", "-threads", "1",
-                "-f", "concat", "-safe", "0", "-i", list_path,
-                "-i", final_audio
-            ]
-            if has_subs:
-                cmd.extend(["-vf", f"ass={ass_path}"])
-            cmd.extend([
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-                "-c:a", "aac", "-b:a", "128k",
-                "-shortest", out_path
-            ])
-            subprocess.run(cmd, check=True)
-        except Exception:
-            subprocess.run([
-                "ffmpeg", "-y", "-threads", "1",
-                "-f", "concat", "-safe", "0", "-i", list_path,
-                "-i", final_audio,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-                "-c:a", "aac", "-b:a", "128k",
-                "-shortest", out_path
-            ], check=True)
+        # 5. Ensamblar video final con subtítulos
+        cmd = [
+            "ffmpeg", "-y", "-threads", "1",
+            "-f", "concat", "-safe", "0", "-i", list_path,
+            "-i", final_audio
+        ]
+        if has_subs:
+            cmd.extend(["-vf", f"ass={ass_path}"])
+        cmd.extend([
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+            "-c:a", "aac", "-b:a", "128k",
+            "-shortest", out_path
+        ])
+        subprocess.run(cmd, check=True)
 
         return FileResponse(out_path, media_type="video/mp4", filename=f"short_{uid}.mp4")
 
