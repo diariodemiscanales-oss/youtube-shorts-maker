@@ -18,6 +18,16 @@ BANNED_TAGS = {
     "crowd", "human", "pool", "swimmer", "swimming pool", "athlete"
 }
 
+STOPWORDS_ES = {
+    "EL", "LA", "LOS", "LAS", "UN", "UNA", "UNOS", "UNAS", "DE", "DEL",
+    "AL", "A", "EN", "CON", "POR", "PARA", "SIN", "SOBRE", "ENTRE", "QUE",
+    "COMO", "CUANDO", "DONDE", "QUIEN", "CUAL", "SU", "SUS", "TU", "TUS",
+    "MI", "MIS", "SE", "LE", "LES", "LO", "NOS", "ES", "SON", "ERA", "FUE",
+    "ESTA", "ESTÁ", "ESTAN", "ESTÁN", "TIENE", "TIENEN", "PUEDE", "PUEDEN",
+    "HACE", "HACEN", "MAS", "MÁS", "PERO", "AUNQUE", "PORQUE", "ASI", "ASÍ",
+    "ADEMAS", "ADEMÁS", "SOLO", "SÓLO", "MUY", "TAN", "SI", "SÍ", "NO", "NI", "O", "Y", "E", "U"
+}
+
 class VideoRequest(BaseModel):
     texto: str
     keywords: str
@@ -42,10 +52,17 @@ def limpiar_archivos(rutas):
 
 def formatear_dos_colores(palabras):
     mayus = [w.upper() for w in palabras]
-    if len(mayus) == 1:
-        return r"{\c&H0000E5FF&}" + mayus[0]
-    # Resaltar en amarillo vibrante la palabra más larga (clave visual)
-    idx_clave = max(range(len(mayus)), key=lambda i: len(re.sub(r'\W+', '', mayus[i])))
+    candidatas = []
+    for i, w in enumerate(mayus):
+        limpia = re.sub(r'\W+', '', w)
+        if len(limpia) >= 5 and limpia not in STOPWORDS_ES:
+            candidatas.append((len(limpia), i))
+
+    if not candidatas:
+        return " ".join(mayus)
+
+    # Resaltar únicamente 1 palabra clave importante en el bloque
+    _, idx_clave = max(candidatas, key=lambda x: x[0])
     resultado = []
     for i, w in enumerate(mayus):
         if i == idx_clave:
@@ -56,7 +73,7 @@ def formatear_dos_colores(palabras):
 
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo (2 Colores + Cero Clips Intrusos)"}
+    return {"status": "Servidor Render listo (Sin Subrayado + Filtro Estricto Tags)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -86,7 +103,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
         gc.collect()
 
-        # Subtítulos ASS a 2 colores (blanco + amarillo en palabra clave)
+        # Subtítulos ASS sin subrayado (Underline=0) y solo palabras importantes en amarillo
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -126,12 +143,12 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                         curr += c_dur
         gc.collect()
 
-        # Música con pulso más dinámico y rápido (tremolo 3.4Hz)
+        # Música con pulso rápido a 120 BPM (tremolo 4.0Hz) + bajo rítmico
         filtro_audio = (
+            "sine=frequency=130.81:sample_rate=44100:duration=60[b1];"
             "sine=frequency=329.63:sample_rate=44100:duration=60[s1];"
-            "sine=frequency=440.00:sample_rate=44100:duration=60[s2];"
-            "sine=frequency=523.25:sample_rate=44100:duration=60[s3];"
-            "[s1][s2][s3]amix=inputs=3:duration=first,tremolo=f=3.4:d=0.70,lowpass=f=2600,volume=0.28[m];"
+            "sine=frequency=523.25:sample_rate=44100:duration=60[s2];"
+            "[b1][s1][s2]amix=inputs=3:duration=first,tremolo=f=4.0:d=0.80,lowpass=f=2800,volume=0.28[m];"
             "[0:a]volume=1.15[v];"
             "[v][m]amix=inputs=2:duration=first[out]"
         )
@@ -146,38 +163,50 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         os.remove(raw_audio)
         gc.collect()
 
-        # Buscar SOLO por la frase completa o el sujeto principal (primera palabra), NUNCA verbos sueltos como 'swimming'
-        query = req.keywords.strip()
+        # Búsqueda estricta: exigir que la palabra clave principal esté en los tags del video
+        query = req.keywords.strip().lower()
+        sujeto_principal = query.split()[0] if query else ""
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept": "application/json"
         }
-        hits = []
+        hits_estrictos = []
+        hits_respaldo = []
         seen_ids = set()
 
         q_list = [query]
-        if query and len(query.split()) > 1:
-            q_list.append(query.split()[0])
+        if sujeto_principal and sujeto_principal != query:
+            q_list.append(sujeto_principal)
 
         for q_try in q_list:
-            if len(hits) >= 10:
+            if len(hits_estrictos) >= 8:
                 break
             r = requests.get(
                 api_endpoint,
-                params={"key": api_key, "q": q_try, "per_page": 25, "order": "popular"},
+                params={"key": api_key, "q": q_try, "per_page": 30, "order": "popular"},
                 headers=headers,
                 timeout=15
             )
             if r.status_code == 200:
                 for h in r.json().get("hits", []):
-                    tags_set = {t.strip().lower() for t in h.get("tags", "").split(",")}
-                    if h["id"] not in seen_ids and not (tags_set & BANNED_TAGS):
-                        seen_ids.add(h["id"])
-                        hits.append(h)
+                    if h["id"] in seen_ids:
+                        continue
+                    tags_raw = h.get("tags", "").lower()
+                    tags_set = {t.strip() for t in tags_raw.split(",")}
+                    if tags_set & BANNED_TAGS:
+                        continue
+                    seen_ids.add(h["id"])
+                    # Comprobar si el sujeto exacto aparece en las etiquetas
+                    if sujeto_principal and sujeto_principal in tags_raw:
+                        hits_estrictos.append(h)
+                    else:
+                        hits_respaldo.append(h)
 
-        # Extraer múltiples fragmentos de 1.8s si hay pocos videos exactos del animal/objeto
-        for idx, hit in enumerate(hits[:8]):
+        # Usar SOLO los videos que contienen el sujeto exacto; solo si hay 0, usar respaldo
+        hits_finales = hits_estrictos if hits_estrictos else hits_respaldo[:6]
+
+        for idx, hit in enumerate(hits_finales[:8]):
             videos = hit.get("videos", {})
             v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url")
             if not v_url:
@@ -196,13 +225,25 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     os.remove(raw_clip)
                 continue
 
-            # Si hay pocos videos exactos (ej. ornitorrinco), sacar 2 tomas distintas (0s y 3s) del mismo video HD
-            offsets = ["0", "3.0"] if len(hits) <= 4 else ["0"]
+            # Si hay pocos videos reales del sujeto (ej. 2 de ornitorrinco), sacar hasta 4 tomas distintas (0s, 2.5s, 5s, 7.5s)
+            if len(hits_finales) <= 3:
+                offsets = ["0", "2.5", "5.0", "7.5"]
+            elif len(hits_finales) <= 5:
+                offsets = ["0", "3.0"]
+            else:
+                offsets = ["0"]
+
             for sub_idx, ss in enumerate(offsets):
                 norm_clip = f"/tmp/norm_{uid}_{idx}_{sub_idx}.mp4"
+                # Alternar ligero zoom en tomas secundarias para que parezcan planos distintos
+                vf_filter = (
+                    "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p"
+                    if sub_idx % 2 == 0 else
+                    "scale=600:1066:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p"
+                )
                 res = subprocess.run([
                     "ffmpeg", "-y", "-threads", "1", "-ss", ss, "-t", "1.8", "-i", raw_clip,
-                    "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p",
+                    "-vf", vf_filter,
                     "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", norm_clip
                 ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if res.returncode == 0 and os.path.exists(norm_clip) and os.path.getsize(norm_clip) > 5000:
