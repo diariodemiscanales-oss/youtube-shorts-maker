@@ -14,7 +14,8 @@ app = FastAPI()
 
 BANNED_TAGS = {
     "car", "cars", "rally", "man", "men", "woman", "women",
-    "person", "people", "face", "portrait", "selfie", "girl", "boy", "crowd", "human"
+    "person", "people", "face", "portrait", "selfie", "girl", "boy",
+    "crowd", "human", "pool", "swimmer", "swimming pool", "athlete"
 }
 
 class VideoRequest(BaseModel):
@@ -39,9 +40,23 @@ def limpiar_archivos(rutas):
             pass
     gc.collect()
 
+def formatear_dos_colores(palabras):
+    mayus = [w.upper() for w in palabras]
+    if len(mayus) == 1:
+        return r"{\c&H0000E5FF&}" + mayus[0]
+    # Resaltar en amarillo vibrante la palabra más larga (clave visual)
+    idx_clave = max(range(len(mayus)), key=lambda i: len(re.sub(r'\W+', '', mayus[i])))
+    resultado = []
+    for i, w in enumerate(mayus):
+        if i == idx_clave:
+            resultado.append(r"{\c&H0000E5FF&}" + w + r"{\c&H00FFFFFF&}")
+        else:
+            resultado.append(w)
+    return " ".join(resultado)
+
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo para Make (HD + Cero Repeticiones)"}
+    return {"status": "Servidor Render listo (2 Colores + Cero Clips Intrusos)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -71,6 +86,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
         gc.collect()
 
+        # Subtítulos ASS a 2 colores (blanco + amarillo en palabra clave)
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -81,7 +97,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                 "PlayResY: 960\n\n"
                 "[V4+ Styles]\n"
                 "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-                "Style: Default,Montserrat,38,&H0000E5FF,&H00FFFFFF,&H00000000,&H90000000,-1,0,0,0,100,100,1.2,0,1,3.5,1,2,30,30,210,1\n\n"
+                "Style: Default,Montserrat,38,&H00FFFFFF,&H0000E5FF,&H00000000,&H90000000,-1,0,0,0,100,100,1.2,0,1,3.5,1,2,30,30,210,1\n\n"
                 "[Events]\n"
                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
             )
@@ -103,18 +119,19 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                             g_dur = c_dur * (sum(len(w) for w in g) / max(1, g_chars))
                             t_start = format_ass_time(g_curr)
                             t_end = format_ass_time(g_curr + g_dur)
-                            text_chunk = " ".join(g).upper()
+                            text_chunk = formatear_dos_colores(g)
                             anim = r"{\fscx88\fscy88\t(0,65,\fscx100\fscy100)}" + text_chunk
                             f.write(f"Dialogue: 0,{t_start},{t_end},Default,,0,0,0,,{anim}\n")
                             g_curr += g_dur
                         curr += c_dur
         gc.collect()
 
+        # Música con pulso más dinámico y rápido (tremolo 3.4Hz)
         filtro_audio = (
             "sine=frequency=329.63:sample_rate=44100:duration=60[s1];"
             "sine=frequency=440.00:sample_rate=44100:duration=60[s2];"
             "sine=frequency=523.25:sample_rate=44100:duration=60[s3];"
-            "[s1][s2][s3]amix=inputs=3:duration=first,tremolo=f=1.6:d=0.65,lowpass=f=2400,volume=0.30[m];"
+            "[s1][s2][s3]amix=inputs=3:duration=first,tremolo=f=3.4:d=0.70,lowpass=f=2600,volume=0.28[m];"
             "[0:a]volume=1.15[v];"
             "[v][m]amix=inputs=2:duration=first[out]"
         )
@@ -129,6 +146,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         os.remove(raw_audio)
         gc.collect()
 
+        # Buscar SOLO por la frase completa o el sujeto principal (primera palabra), NUNCA verbos sueltos como 'swimming'
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {
@@ -141,10 +159,9 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         q_list = [query]
         if query and len(query.split()) > 1:
             q_list.append(query.split()[0])
-            q_list.append(query.split()[-1])
 
         for q_try in q_list:
-            if len(hits) >= 12:
+            if len(hits) >= 10:
                 break
             r = requests.get(
                 api_endpoint,
@@ -159,15 +176,14 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                         seen_ids.add(h["id"])
                         hits.append(h)
 
-        for idx, hit in enumerate(hits[:12]):
+        # Extraer múltiples fragmentos de 1.8s si hay pocos videos exactos del animal/objeto
+        for idx, hit in enumerate(hits[:8]):
             videos = hit.get("videos", {})
             v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url")
             if not v_url:
                 continue
 
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
-            norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
-
             with requests.get(v_url, headers=headers, stream=True, timeout=20) as r_vid:
                 if r_vid.status_code != 200:
                     continue
@@ -180,27 +196,32 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     os.remove(raw_clip)
                 continue
 
-            subprocess.run([
-                "ffmpeg", "-y", "-threads", "1", "-t", "1.8", "-i", raw_clip,
-                "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p",
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", norm_clip
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # Si hay pocos videos exactos (ej. ornitorrinco), sacar 2 tomas distintas (0s y 3s) del mismo video HD
+            offsets = ["0", "3.0"] if len(hits) <= 4 else ["0"]
+            for sub_idx, ss in enumerate(offsets):
+                norm_clip = f"/tmp/norm_{uid}_{idx}_{sub_idx}.mp4"
+                res = subprocess.run([
+                    "ffmpeg", "-y", "-threads", "1", "-ss", ss, "-t", "1.8", "-i", raw_clip,
+                    "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p",
+                    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", norm_clip
+                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if res.returncode == 0 and os.path.exists(norm_clip) and os.path.getsize(norm_clip) > 5000:
+                    clip_paths.append(norm_clip)
+                    archivos_temporales.append(norm_clip)
 
             os.remove(raw_clip)
-            clip_paths.append(norm_clip)
-            archivos_temporales.append(norm_clip)
             gc.collect()
 
         if not clip_paths:
-            raise RuntimeError("No se encontraron clips en calidad HD en Pixabay para esas palabras clave.")
+            raise RuntimeError("No se encontraron clips en calidad HD en Pixabay para ese sujeto.")
 
         with open(list_path, "w", encoding="utf-8") as f:
-            for cp in clip_paths:
-                f.write(f"file '{cp}'\n")
-            extra = list(clip_paths)
-            random.shuffle(extra)
-            for cp in extra:
-                f.write(f"file '{cp}'\n")
+            for vuelta in range(4):
+                lote = list(clip_paths)
+                if vuelta > 0:
+                    random.shuffle(lote)
+                for cp in lote:
+                    f.write(f"file '{cp}'\n")
 
         try:
             cmd = [
