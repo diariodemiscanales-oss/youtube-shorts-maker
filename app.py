@@ -75,7 +75,7 @@ def formatear_dos_colores(palabras):
 
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo (Filtro Armas + Visuales Seguros)"}
+    return {"status": "Servidor Render listo (Rapido 512MB Safe)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -179,11 +179,11 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
             q_list.append(sujeto_principal)
 
         for q_try in q_list:
-            if len(hits_estrictos) >= 12:
+            if len(hits_estrictos) >= 10:
                 break
             r = requests.get(
                 api_endpoint,
-                params={"key": api_key, "q": q_try, "per_page": 40, "order": "popular", "video_type": "film", "safesearch": "true"},
+                params={"key": api_key, "q": q_try, "per_page": 35, "order": "popular", "video_type": "film", "safesearch": "true"},
                 headers=headers,
                 timeout=15
             )
@@ -200,9 +200,9 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                         hits_estrictos.append(h)
 
         total_encontrados = len(hits_estrictos)
-        duracion_corte = "2.2" if total_encontrados >= 10 else ("3.2" if total_encontrados >= 6 else "4.5")
+        duracion_corte = "2.4" if total_encontrados >= 9 else ("3.2" if total_encontrados >= 6 else "4.5")
 
-        for idx, hit in enumerate(hits_estrictos[:12]):
+        for idx, hit in enumerate(hits_estrictos[:10]):
             videos = hit.get("videos", {})
             v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url")
             if not v_url:
@@ -222,15 +222,10 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                 continue
 
             norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
-            vf_filter = (
-                "scale=620:1102:force_original_aspect_ratio=increase,"
-                "zoompan=z='min(zoom+0.0012,1.12)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=540x960:fps=24,"
-                "format=yuv420p"
-            )
             res = subprocess.run([
                 "ffmpeg", "-y", "-threads", "1", "-t", duracion_corte, "-i", raw_clip,
-                "-vf", vf_filter,
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", norm_clip
+                "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", norm_clip
             ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             if res.returncode == 0 and os.path.exists(norm_clip) and os.path.getsize(norm_clip) > 5000:
@@ -257,7 +252,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
             if has_subs:
                 cmd.extend(["-vf", f"ass='{ass_path}'"])
             cmd.extend([
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
                 "-c:a", "copy",
                 "-shortest", "-movflags", "+faststart", out_path
             ])
@@ -267,7 +262,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                 "ffmpeg", "-y", "-threads", "1",
                 "-f", "concat", "-safe", "0", "-i", list_path,
                 "-i", final_audio,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
                 "-c:a", "copy",
                 "-shortest", "-movflags", "+faststart", out_path
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
