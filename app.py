@@ -19,9 +19,9 @@ app = FastAPI()
 ENV_PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 USER_AGENT = "YouTubeShortsBot/1.0 (contact@example.com)"
 
-PIXABAY_ENDPOINT = "https://pixabay.com" + "/api/videos/"
-NASA_ENDPOINT = "https://nasa.gov" + "/search"
-WIKIMEDIA_ENDPOINT = "https://wikimedia.org" + "/w/api.php"
+PIXABAY_ENDPOINT = "https://" + "pixabay.com" + "/api/videos/"
+NASA_ENDPOINT = "https://" + "images-api." + "nasa.gov" + "/search"
+WIKIMEDIA_ENDPOINT = "https://" + "commons." + "wikimedia.org" + "/w/api.php"
 
 BANNED_TERMS = {
     "weapon", "weapons", "gun", "guns", "rifle", "pistol", "bullet", "shoot",
@@ -31,7 +31,7 @@ BANNED_TERMS = {
     "person", "people", "man", "men", "woman", "women", "girl", "boy",
     "child", "children", "kid", "kids", "human", "face", "portrait", "crowd",
     "selfie", "couple", "family", "baby", "hand", "hands", "finger", "body",
-    "smoke", "abstract", "ink", "background", "bokeh", "particles"
+    "smoke", "abstract", "ink", "background", "bokeh", "particles", "swan", "duck"
 }
 
 STOPWORDS_ES = {
@@ -108,7 +108,7 @@ def buscar_pixabay(query: str, api_key: str) -> list[str]:
             "q": query,
             "video_type": "film",
             "safesearch": "true",
-            "per_page": 15,
+            "per_page": 20,
             "min_width": 720,
         }
         r = requests.get(PIXABAY_ENDPOINT, params=params, headers={"User-Agent": USER_AGENT}, timeout=12)
@@ -194,7 +194,7 @@ def buscar_wikimedia(query: str) -> list[str]:
             "generator": "search",
             "gsrsearch": f"filetype:video {query}",
             "gsrnamespace": 6,
-            "gsrlimit": 12,
+            "gsrlimit": 15,
             "prop": "imageinfo",
             "iiprop": "url|size|mime",
         }
@@ -234,7 +234,6 @@ def obtener_clips_multifuente(
         if not q_limpia or not texto_es_seguro(q_limpia):
             continue
 
-        # Buscamos en paralelo en las 3 fuentes para mezclar tomas exactas
         pix = buscar_pixabay(q_limpia, api_key)
         wiki = buscar_wikimedia(q_limpia)
         nasa = buscar_nasa(q_limpia)
@@ -244,17 +243,16 @@ def obtener_clips_multifuente(
                 vistas.add(u)
                 candidatos.append(u)
 
-        # Si la frase tiene varias palabras, probamos tambien con la palabra principal sola
         palabras_q = [p for p in q_limpia.split() if len(p) >= 4]
-        if len(candidatos) < necesarios and len(palabras_q) > 1:
-            for sub_q in palabras_q:
-                for u in buscar_pixabay(sub_q, api_key) + buscar_wikimedia(sub_q):
-                    if u not in vistas:
-                        vistas.add(u)
-                        candidatos.append(u)
+        if len(candidatos) < 2 and len(palabras_q) > 1:
+            sujeto = palabras_q[0]
+            for u in buscar_pixabay(sujeto, api_key) + buscar_wikimedia(sujeto):
+                if u not in vistas:
+                    vistas.add(u)
+                    candidatos.append(u)
 
-    if len(candidatos) < necesarios:
-        for respaldo in ("underwater nature", "forest wildlife", "ocean waves"):
+    if len(candidatos) < 1:
+        for respaldo in ("deep ocean coral", "forest wildlife", "night sky stars"):
             for u in buscar_pixabay(respaldo, api_key):
                 if u not in vistas:
                     vistas.add(u)
@@ -295,8 +293,26 @@ def es_palabra_clave(palabra: str) -> bool:
     return limpia not in STOPWORDS_ES
 
 
+def calcular_tiempos_respaldo(texto: str, duracion_total: float) -> list[dict]:
+    tokens = [t for t in texto.split() if t.strip()]
+    if not tokens:
+        return []
+    pesos = [max(2, len(re.sub(r"[^\w]", "", t))) for t in tokens]
+    suma_pesos = float(sum(pesos))
+    t_actual = 0.0
+    resultado = []
+    for tok, peso in zip(tokens, pesos):
+        dur = (peso / suma_pesos) * duracion_total
+        resultado.append({
+            "word": tok,
+            "start": t_actual,
+            "end": t_actual + dur,
+        })
+        t_actual += dur
+    return resultado
+
+
 def generar_subtitulos_ass(palabras_tiempos: list[dict], ruta_ass: str):
-    # DejaVu Sans viene preinstalada en Linux/Render y renderiza identica a Montserrat Bold
     header = """[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -306,7 +322,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,DejaVu Sans,44,&H00FFFFFF,&H0000E5FF,&H00000000,&H99000000,-1,0,0,0,100,100,0,0,1,4,1,2,60,60,240,1
+Style: Default,DejaVu Sans,46,&H00FFFFFF,&H0000E5FF,&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,60,60,250,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -334,7 +350,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if i + 1 < len(bloques):
             fin = max(b[-1]["end"], bloques[i + 1][0]["start"])
         else:
-            fin = b[-1]["end"] + 0.50
+            fin = b[-1]["end"] + 0.15
 
         partes = []
         for token in b:
@@ -372,11 +388,10 @@ async def sintetizar_voz_y_tiempos(texto: str, voz: str, ruta_audio: str) -> lis
 
 
 def generar_beat_profundo(ruta_wav: str, duracion: float):
-    # Sub-bajo calido + pulso de bombo suave (sin notas agudas tipo pitido)
     sample_rate = 22050
     total_samples = int(sample_rate * duracion)
-    beat_sec = 60.0 / 128.0
-    bass_notes = [65.41, 55.0, 73.42, 49.0]  # C2 - A1 - D2 - G1 (graves profundos)
+    beat_sec = 60.0 / 132.0
+    bass_notes = [110.0, 87.31, 130.81, 98.0]
 
     with wave.open(ruta_wav, "w") as wf:
         wf.setnchannels(1)
@@ -392,22 +407,24 @@ def generar_beat_profundo(ruta_wav: str, duracion: float):
                 beat_idx = int(t / beat_sec)
                 bar_idx = (beat_idx // 4) % 4
                 beat_pos = (t % beat_sec) / beat_sec
-                eighth_pos = (t % (beat_sec / 2.0)) / (beat_sec / 2.0)
+                sixteenth_idx = int(t / (beat_sec / 4.0)) % 16
+                sixteenth_pos = (t % (beat_sec / 4.0)) / (beat_sec / 4.0)
 
-                # Bombo redondo y suave
-                kick_env = math.exp(-14.0 * beat_pos)
-                kick_freq = 48.0 + 55.0 * math.exp(-22.0 * beat_pos)
-                kick = math.sin(2.0 * math.pi * kick_freq * t) * kick_env * 0.35
+                kick = 0.0
+                if beat_idx % 2 == 0:
+                    kick_env = math.exp(-12.0 * beat_pos)
+                    kick_freq = 55.0 + 65.0 * math.exp(-20.0 * beat_pos)
+                    kick = math.sin(2.0 * math.pi * kick_freq * t) * kick_env * 0.45
 
-                # Linea de bajo grave a contratiempo
                 f_bass = bass_notes[bar_idx]
-                bass_env = math.exp(-4.0 * eighth_pos) * (0.4 if eighth_pos < 0.5 else 1.0)
+                pattern = 1.0 if sixteenth_idx in (0, 3, 6, 8, 11, 14) else 0.35
+                bass_env = math.exp(-5.0 * sixteenth_pos) * pattern
                 bass = (
-                    math.sin(2.0 * math.pi * f_bass * t) * 0.30
-                    + math.sin(2.0 * math.pi * (f_bass * 2.0) * t) * 0.10
+                    math.sin(2.0 * math.pi * f_bass * t) * 0.38
+                    + math.sin(2.0 * math.pi * (f_bass * 2.0) * t) * 0.18
                 ) * bass_env
 
-                val = max(-0.90, min(0.90, kick + bass))
+                val = max(-0.92, min(0.92, kick + bass))
                 buf.extend(struct.pack("<h", int(val * 32767)))
             wf.writeframes(buf)
 
@@ -439,7 +456,11 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         ruta_voz = os.path.join(temp_dir, "voz.mp3")
         palabras = await sintetizar_voz_y_tiempos(guion, req.voz, ruta_voz)
         dur_voz = obtener_duracion_audio(ruta_voz)
-        dur_total = dur_voz + 0.85
+
+        if not palabras:
+            palabras = calcular_tiempos_respaldo(guion, dur_voz)
+
+        dur_total = dur_voz + 0.25
 
         ruta_ass = os.path.join(temp_dir, "subs.ass")
         generar_subtitulos_ass(palabras, ruta_ass)
@@ -451,7 +472,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         if not queries:
             queries = ["nature wildlife"]
 
-        # 5 cortes rapidos (~4.5s cada uno) para que ninguna toma se congele
         num_clips = 5
         clips = obtener_clips_multifuente(queries, api_key, temp_dir, necesarios=num_clips)
 
@@ -459,7 +479,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         segmentos = []
         for idx, clip_in in enumerate(clips[:num_clips]):
             seg_out = os.path.join(temp_dir, f"seg_{idx}.mp4")
-            # Zoom suave (1.0 -> 1.06) + cortes cortos para ritmo dinamico sin congelamientos
             cmd_seg = [
                 "ffmpeg", "-y", "-threads", "1",
                 "-stream_loop", "-1", "-i", clip_in,
@@ -476,7 +495,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
             for s in segmentos:
                 f.write(f"file '{os.path.basename(s)}'\n")
 
-        video_base = os.path.join(temp_dir, "base.mp4")
         subprocess.run(
             ["ffmpeg", "-y", "-threads", "1", "-f", "concat", "-safe", "0", "-i", "concat.txt", "-c", "copy", "base.mp4"],
             cwd=temp_dir, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -489,9 +507,9 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
             "-i", "voz.mp3",
             "-i", "beat.wav",
             "-filter_complex",
-            "[0:v]scale=1080:1920:flags=bilinear,subtitles=subs.ass[v];"
-            "[1:a]apad=pad_dur=0.85,volume=1.35[voz];"
-            "[2:a]lowpass=f=220,volume=0.25[mus];"
+            "[0:v]scale=1080:1920:flags=bilinear,subtitles=subs.ass:fontsdir=/usr/share/fonts[v];"
+            "[1:a]apad=pad_dur=0.25,volume=1.35[voz];"
+            "[2:a]volume=0.35[mus];"
             "[voz][mus]amix=inputs=2:duration=first:dropout_transition=0[a]",
             "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
