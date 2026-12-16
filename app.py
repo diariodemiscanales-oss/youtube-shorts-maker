@@ -15,7 +15,8 @@ app = FastAPI()
 BANNED_TAGS = {
     "car", "cars", "rally", "man", "men", "woman", "women",
     "person", "people", "face", "portrait", "selfie", "girl", "boy",
-    "crowd", "human", "pool", "swimmer", "swimming pool", "athlete"
+    "crowd", "human", "pool", "swimmer", "swimming pool", "athlete",
+    "animation", "cartoon", "3d", "illustration", "drawing", "christmas", "santa"
 }
 
 STOPWORDS_ES = {
@@ -72,7 +73,7 @@ def formatear_dos_colores(palabras):
 
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo (Arpegio Rapido + Subtitulos 1 Linea)"}
+    return {"status": "Servidor Render listo (Cero Repeticiones + Sin Animaciones)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -102,7 +103,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
         gc.collect()
 
-        # Subtítulos ASS en tamaño 35 para que quepan en 1 sola línea limpia
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -142,7 +142,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                         curr += c_dur
         gc.collect()
 
-        # Melodía electrónica arpegiada rápida (4 notas en secuencia a 135 BPM) + bajo rítmico
         filtro_audio = (
             "aevalsrc='0.35*sin(2*PI*t*(220*(lt(mod(t,0.88),0.22))+261.63*(gte(mod(t,0.88),0.22)*lt(mod(t,0.88),0.44))+329.63*(gte(mod(t,0.88),0.44)*lt(mod(t,0.88),0.66))+392.00*(gte(mod(t,0.88),0.66))))*exp(-6*mod(t,0.22))+0.25*sin(2*PI*110*t)*exp(-4*mod(t,0.44))':s=44100:d=60[arp];"
             "[arp]lowpass=f=2200,volume=0.22[m];"
@@ -168,7 +167,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
             "Accept": "application/json"
         }
         hits_estrictos = []
-        hits_respaldo = []
         seen_ids = set()
 
         q_list = [query]
@@ -176,11 +174,11 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
             q_list.append(sujeto_principal)
 
         for q_try in q_list:
-            if len(hits_estrictos) >= 8:
+            if len(hits_estrictos) >= 14:
                 break
             r = requests.get(
                 api_endpoint,
-                params={"key": api_key, "q": q_try, "per_page": 30, "order": "popular"},
+                params={"key": api_key, "q": q_try, "per_page": 40, "order": "popular", "video_type": "film"},
                 headers=headers,
                 timeout=15
             )
@@ -192,15 +190,15 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     tags_set = {t.strip() for t in tags_raw.split(",")}
                     if tags_set & BANNED_TAGS:
                         continue
-                    seen_ids.add(h["id"])
                     if sujeto_principal and sujeto_principal in tags_raw:
+                        seen_ids.add(h["id"])
                         hits_estrictos.append(h)
-                    else:
-                        hits_respaldo.append(h)
 
-        hits_finales = hits_estrictos if hits_estrictos else hits_respaldo[:6]
+        # Ajustar duración de corte según cantidad de videos únicos encontrados para no repetir nunca
+        total_encontrados = len(hits_estrictos)
+        duracion_corte = "2.2" if total_encontrados >= 10 else ("3.2" if total_encontrados >= 6 else "4.5")
 
-        for idx, hit in enumerate(hits_finales[:8]):
+        for idx, hit in enumerate(hits_estrictos[:14]):
             videos = hit.get("videos", {})
             v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url")
             if not v_url:
@@ -219,43 +217,34 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     os.remove(raw_clip)
                 continue
 
-            if len(hits_finales) <= 3:
-                offsets = ["0", "2.5", "5.0", "7.5"]
-            elif len(hits_finales) <= 5:
-                offsets = ["0", "3.0"]
-            else:
-                offsets = ["0"]
+            norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
+            # Zoom suave dinámico para dar movimiento continuo sin repetir planos
+            vf_filter = (
+                "scale=620:1102:force_original_aspect_ratio=increase,"
+                "zoompan=z='min(zoom+0.0012,1.12)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=540x960:fps=24,"
+                "format=yuv420p"
+            )
+            res = subprocess.run([
+                "ffmpeg", "-y", "-threads", "1", "-t", duracion_corte, "-i", raw_clip,
+                "-vf", vf_filter,
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", norm_clip
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-            for sub_idx, ss in enumerate(offsets):
-                norm_clip = f"/tmp/norm_{uid}_{idx}_{sub_idx}.mp4"
-                # Primer plano más marcado en tomas secundarias para evitar saltos visuales
-                vf_filter = (
-                    "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p"
-                    if sub_idx % 2 == 0 else
-                    "scale=640:1138:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p"
-                )
-                res = subprocess.run([
-                    "ffmpeg", "-y", "-threads", "1", "-ss", ss, "-t", "1.8", "-i", raw_clip,
-                    "-vf", vf_filter,
-                    "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", norm_clip
-                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if res.returncode == 0 and os.path.exists(norm_clip) and os.path.getsize(norm_clip) > 5000:
-                    clip_paths.append(norm_clip)
-                    archivos_temporales.append(norm_clip)
+            if res.returncode == 0 and os.path.exists(norm_clip) and os.path.getsize(norm_clip) > 5000:
+                clip_paths.append(norm_clip)
+                archivos_temporales.append(norm_clip)
 
             os.remove(raw_clip)
             gc.collect()
 
         if not clip_paths:
-            raise RuntimeError("No se encontraron clips en calidad HD en Pixabay para ese sujeto.")
+            raise RuntimeError("No se encontraron clips reales en Pixabay para ese sujeto.")
 
+        # Mezclar orden una sola vez sin repetir clips
+        random.shuffle(clip_paths)
         with open(list_path, "w", encoding="utf-8") as f:
-            for vuelta in range(4):
-                lote = list(clip_paths)
-                if vuelta > 0:
-                    random.shuffle(lote)
-                for cp in lote:
-                    f.write(f"file '{cp}'\n")
+            for cp in clip_paths:
+                f.write(f"file '{cp}'\n")
 
         try:
             cmd = [
