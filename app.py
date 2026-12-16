@@ -41,7 +41,7 @@ def limpiar_archivos(rutas):
 
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo para Make (512MB Safe v2)"}
+    return {"status": "Servidor Render listo para Make (512MB Safe v3)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -133,13 +133,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         os.remove(raw_audio)
         gc.collect()
 
-        # 4. Buscar 6 clips coherentes en Pixabay
+        # 4. Buscar 6 clips coherentes en Pixabay API oficial
         query = req.keywords.strip()
-        api_endpoint = "https://pixabay.com"
+        api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "application/json, video/mp4, */*",
-            "Referer": "https://pixabay.com"
+            "Accept": "application/json"
         }
         hits = []
         seen_ids = set()
