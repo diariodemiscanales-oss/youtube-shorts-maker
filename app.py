@@ -61,7 +61,6 @@ def formatear_dos_colores(palabras):
     if not candidatas:
         return " ".join(mayus)
 
-    # Resaltar únicamente 1 palabra clave importante en el bloque
     _, idx_clave = max(candidatas, key=lambda x: x[0])
     resultado = []
     for i, w in enumerate(mayus):
@@ -73,7 +72,7 @@ def formatear_dos_colores(palabras):
 
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo (Sin Subrayado + Filtro Estricto Tags)"}
+    return {"status": "Servidor Render listo (Arpegio Rapido + Subtitulos 1 Linea)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -103,7 +102,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
         gc.collect()
 
-        # Subtítulos ASS sin subrayado (Underline=0) y solo palabras importantes en amarillo
+        # Subtítulos ASS en tamaño 35 para que quepan en 1 sola línea limpia
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -114,7 +113,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                 "PlayResY: 960\n\n"
                 "[V4+ Styles]\n"
                 "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-                "Style: Default,Montserrat,38,&H00FFFFFF,&H0000E5FF,&H00000000,&H90000000,-1,0,0,0,100,100,1.2,0,1,3.5,1,2,30,30,210,1\n\n"
+                "Style: Default,Montserrat,35,&H00FFFFFF,&H0000E5FF,&H00000000,&H90000000,-1,0,0,0,100,100,1.0,0,1,3.5,1,2,25,25,215,1\n\n"
                 "[Events]\n"
                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
             )
@@ -143,13 +142,11 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                         curr += c_dur
         gc.collect()
 
-        # Música con pulso rápido a 120 BPM (tremolo 4.0Hz) + bajo rítmico
+        # Melodía electrónica arpegiada rápida (4 notas en secuencia a 135 BPM) + bajo rítmico
         filtro_audio = (
-            "sine=frequency=130.81:sample_rate=44100:duration=60[b1];"
-            "sine=frequency=329.63:sample_rate=44100:duration=60[s1];"
-            "sine=frequency=523.25:sample_rate=44100:duration=60[s2];"
-            "[b1][s1][s2]amix=inputs=3:duration=first,tremolo=f=4.0:d=0.80,lowpass=f=2800,volume=0.28[m];"
-            "[0:a]volume=1.15[v];"
+            "aevalsrc='0.35*sin(2*PI*t*(220*(lt(mod(t,0.88),0.22))+261.63*(gte(mod(t,0.88),0.22)*lt(mod(t,0.88),0.44))+329.63*(gte(mod(t,0.88),0.44)*lt(mod(t,0.88),0.66))+392.00*(gte(mod(t,0.88),0.66))))*exp(-6*mod(t,0.22))+0.25*sin(2*PI*110*t)*exp(-4*mod(t,0.44))':s=44100:d=60[arp];"
+            "[arp]lowpass=f=2200,volume=0.22[m];"
+            "[0:a]volume=1.18[v];"
             "[v][m]amix=inputs=2:duration=first[out]"
         )
         subprocess.run([
@@ -163,7 +160,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         os.remove(raw_audio)
         gc.collect()
 
-        # Búsqueda estricta: exigir que la palabra clave principal esté en los tags del video
         query = req.keywords.strip().lower()
         sujeto_principal = query.split()[0] if query else ""
         api_endpoint = "https://pixabay.com" + "/api/videos/"
@@ -197,13 +193,11 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     if tags_set & BANNED_TAGS:
                         continue
                     seen_ids.add(h["id"])
-                    # Comprobar si el sujeto exacto aparece en las etiquetas
                     if sujeto_principal and sujeto_principal in tags_raw:
                         hits_estrictos.append(h)
                     else:
                         hits_respaldo.append(h)
 
-        # Usar SOLO los videos que contienen el sujeto exacto; solo si hay 0, usar respaldo
         hits_finales = hits_estrictos if hits_estrictos else hits_respaldo[:6]
 
         for idx, hit in enumerate(hits_finales[:8]):
@@ -225,7 +219,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     os.remove(raw_clip)
                 continue
 
-            # Si hay pocos videos reales del sujeto (ej. 2 de ornitorrinco), sacar hasta 4 tomas distintas (0s, 2.5s, 5s, 7.5s)
             if len(hits_finales) <= 3:
                 offsets = ["0", "2.5", "5.0", "7.5"]
             elif len(hits_finales) <= 5:
@@ -235,11 +228,11 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
 
             for sub_idx, ss in enumerate(offsets):
                 norm_clip = f"/tmp/norm_{uid}_{idx}_{sub_idx}.mp4"
-                # Alternar ligero zoom en tomas secundarias para que parezcan planos distintos
+                # Primer plano más marcado en tomas secundarias para evitar saltos visuales
                 vf_filter = (
                     "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p"
                     if sub_idx % 2 == 0 else
-                    "scale=600:1066:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p"
+                    "scale=640:1138:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p"
                 )
                 res = subprocess.run([
                     "ffmpeg", "-y", "-threads", "1", "-ss", ss, "-t", "1.8", "-i", raw_clip,
