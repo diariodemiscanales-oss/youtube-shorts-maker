@@ -31,7 +31,8 @@ BANNED_TERMS = {
     "person", "people", "man", "men", "woman", "women", "girl", "boy",
     "child", "children", "kid", "kids", "human", "face", "portrait", "crowd",
     "selfie", "couple", "family", "baby", "hand", "hands", "finger", "body",
-    "smoke", "abstract", "ink", "background", "bokeh", "particles", "swan", "duck"
+    "smoke", "abstract", "ink", "background", "bokeh", "particles", "swan",
+    "duck", "diver", "scuba", "diving", "swimmer"
 }
 
 STOPWORDS_ES = {
@@ -47,7 +48,8 @@ STOPWORDS_ES = {
     "estan", "hay", "tiene", "tienen", "puede", "pueden", "hace", "hacen",
     "todo", "toda", "todos", "todas", "otro", "otra", "otros", "otras", "cada",
     "solo", "tambien", "asi", "aqui", "alli", "ahora", "antes", "despues",
-    "sabias", "dato", "curioso", "increible", "realmente", "verdad"
+    "sabias", "dato", "curioso", "increible", "realmente", "verdad", "sobreviviendo",
+    "preferirias", "cotidiana", "elimine", "vivir", "siempre", "toda", "vida"
 }
 
 
@@ -76,6 +78,13 @@ def texto_es_seguro(texto: str) -> bool:
     return len(palabras.intersection(BANNED_TERMS)) == 0
 
 
+def coincide_tema(metadata: str, terminos_clave: list[str]) -> bool:
+    if not terminos_clave:
+        return True
+    meta_low = metadata.lower()
+    return any(t in meta_low for t in terminos_clave)
+
+
 def descargar_streaming(url: str, destino: str, timeout: int = 35) -> bool:
     headers = {"User-Agent": USER_AGENT}
     try:
@@ -98,7 +107,7 @@ def descargar_streaming(url: str, destino: str, timeout: int = 35) -> bool:
         return False
 
 
-def buscar_pixabay(query: str, api_key: str) -> list[str]:
+def buscar_pixabay(query: str, api_key: str, terminos_clave: list[str]) -> list[str]:
     if not api_key or not query:
         return []
     urls = []
@@ -108,7 +117,7 @@ def buscar_pixabay(query: str, api_key: str) -> list[str]:
             "q": query,
             "video_type": "film",
             "safesearch": "true",
-            "per_page": 20,
+            "per_page": 25,
             "min_width": 720,
         }
         r = requests.get(PIXABAY_ENDPOINT, params=params, headers={"User-Agent": USER_AGENT}, timeout=12)
@@ -119,6 +128,8 @@ def buscar_pixabay(query: str, api_key: str) -> list[str]:
         for hit in hits:
             tags = hit.get("tags", "")
             if not texto_es_seguro(tags):
+                continue
+            if not coincide_tema(tags, terminos_clave):
                 continue
             videos = hit.get("videos", {})
             for calidad in ("medium", "small", "large"):
@@ -131,7 +142,7 @@ def buscar_pixabay(query: str, api_key: str) -> list[str]:
     return urls
 
 
-def buscar_nasa(query: str) -> list[str]:
+def buscar_nasa(query: str, terminos_clave: list[str]) -> list[str]:
     if not query:
         return []
     urls = []
@@ -144,12 +155,14 @@ def buscar_nasa(query: str) -> list[str]:
         )
         if r.status_code != 200:
             return []
-        items = r.json().get("collection", {}).get("items", [])[:6]
+        items = r.json().get("collection", {}).get("items", [])[:8]
         random.shuffle(items)
         for item in items:
             data = (item.get("data") or [{}])[0]
             meta = f"{data.get('title', '')} {data.get('description', '')}"
             if not texto_es_seguro(meta):
+                continue
+            if not coincide_tema(meta, terminos_clave):
                 continue
             href = item.get("href")
             if not href:
@@ -176,14 +189,14 @@ def buscar_nasa(query: str) -> list[str]:
                 )
             if elegido:
                 urls.append(elegido)
-                if len(urls) >= 3:
+                if len(urls) >= 4:
                     break
     except Exception:
         pass
     return urls
 
 
-def buscar_wikimedia(query: str) -> list[str]:
+def buscar_wikimedia(query: str, terminos_clave: list[str]) -> list[str]:
     if not query:
         return []
     urls = []
@@ -194,7 +207,7 @@ def buscar_wikimedia(query: str) -> list[str]:
             "generator": "search",
             "gsrsearch": f"filetype:video {query}",
             "gsrnamespace": 6,
-            "gsrlimit": 15,
+            "gsrlimit": 20,
             "prop": "imageinfo",
             "iiprop": "url|size|mime",
         }
@@ -211,6 +224,8 @@ def buscar_wikimedia(query: str) -> list[str]:
         for page in pages:
             title = page.get("title", "")
             if not texto_es_seguro(title):
+                continue
+            if not coincide_tema(title, terminos_clave):
                 continue
             info = (page.get("imageinfo") or [{}])[0]
             mime = info.get("mime", "")
@@ -234,26 +249,30 @@ def obtener_clips_multifuente(
         if not q_limpia or not texto_es_seguro(q_limpia):
             continue
 
-        pix = buscar_pixabay(q_limpia, api_key)
-        wiki = buscar_wikimedia(q_limpia)
-        nasa = buscar_nasa(q_limpia)
+        terminos_clave = [w.lower() for w in q_limpia.split() if len(w) >= 4]
+
+        # Buscamos estrictamente clips cuyas etiquetas/titulos coincidan con el sujeto
+        pix = buscar_pixabay(q_limpia, api_key, terminos_clave)
+        wiki = buscar_wikimedia(q_limpia, terminos_clave)
+        nasa = buscar_nasa(q_limpia, terminos_clave)
 
         for u in pix + wiki + nasa:
             if u not in vistas:
                 vistas.add(u)
                 candidatos.append(u)
 
-        palabras_q = [p for p in q_limpia.split() if len(p) >= 4]
-        if len(candidatos) < 2 and len(palabras_q) > 1:
-            sujeto = palabras_q[0]
-            for u in buscar_pixabay(sujeto, api_key) + buscar_wikimedia(sujeto):
+        # Si aun hay menos de 3 clips, buscamos solo por el sujeto principal (primera palabra) manteniendo el filtro estricto
+        if len(candidatos) < 3 and terminos_clave:
+            sujeto = terminos_clave[0]
+            for u in buscar_pixabay(sujeto, api_key, [sujeto]) + buscar_wikimedia(sujeto, [sujeto]):
                 if u not in vistas:
                     vistas.add(u)
                     candidatos.append(u)
 
-    if len(candidatos) < 1:
-        for respaldo in ("deep ocean coral", "forest wildlife", "night sky stars"):
-            for u in buscar_pixabay(respaldo, api_key):
+    # Respaldo solo si el tema devolvio 0 resultados reales en las 3 plataformas
+    if len(candidatos) == 0:
+        for respaldo in ("deep ocean coral", "forest trees", "night sky stars"):
+            for u in buscar_pixabay(respaldo, api_key, []):
                 if u not in vistas:
                     vistas.add(u)
                     candidatos.append(u)
@@ -272,6 +291,7 @@ def obtener_clips_multifuente(
             detail=f"Sin clips descargables (candidatos={len(candidatos)}, key_ok={bool(api_key)}).",
         )
 
+    # Reutilizamos unicamente los clips exactos descargados del tema (sin meter relleno aleatorio)
     while len(descargados) < necesarios:
         descargados.append(descargados[len(descargados) % len(descargados)])
 
@@ -286,9 +306,13 @@ def formato_tiempo_ass(segundos: float) -> str:
     return f"{h}:{m:02d}:{s:05.2f}"
 
 
-def es_palabra_clave(palabra: str) -> bool:
-    limpia = re.sub(r"[^\wáéíóúüñÁÉÍÓÚÜÑ]", "", palabra).lower()
-    if len(limpia) < 5:
+def limpiar_palabra(palabra: str) -> str:
+    return re.sub(r"[^\wáéíóúüñÁÉÍÓÚÜÑ]", "", palabra).lower()
+
+
+def es_candidata_clave(palabra: str) -> bool:
+    limpia = limpiar_palabra(palabra)
+    if len(limpia) < 6:
         return False
     return limpia not in STOPWORDS_ES
 
@@ -322,7 +346,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,DejaVu Sans,46,&H00FFFFFF,&H0000E5FF,&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,60,60,250,1
+Style: Default,DejaVu Sans,56,&H00FFFFFF,&H0000E5FF,&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,1,4,2,2,55,55,260,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -335,7 +359,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         w = item["word"].strip()
         if not w:
             continue
-        if grupo and (len(grupo) >= 3 or chars_acumulados + len(w) > 20):
+        if grupo and (len(grupo) >= 3 or chars_acumulados + len(w) > 19):
             bloques.append(grupo)
             grupo = []
             chars_acumulados = 0
@@ -352,10 +376,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         else:
             fin = b[-1]["end"] + 0.15
 
+        # Elegir MAXIMO 1 palabra clave por linea (la mas larga entre las candidatas)
+        idx_destacado = -1
+        mejor_len = 0
+        for idx_tok, token in enumerate(b):
+            if es_candidata_clave(token["word"]):
+                l = len(limpiar_palabra(token["word"]))
+                if l > mejor_len:
+                    mejor_len = l
+                    idx_destacado = idx_tok
+
         partes = []
-        for token in b:
+        for idx_tok, token in enumerate(b):
             txt = token["word"].replace("{", "").replace("}", "")
-            if es_palabra_clave(txt):
+            if idx_tok == idx_destacado:
                 partes.append(r"{\c&H00E5FF&}" + txt + r"{\c&HFFFFFF&}")
             else:
                 partes.append(txt)
@@ -387,11 +421,17 @@ async def sintetizar_voz_y_tiempos(texto: str, voz: str, ruta_audio: str) -> lis
     return palabras
 
 
-def generar_beat_profundo(ruta_wav: str, duracion: float):
+def generar_fondo_ambiental(ruta_wav: str, duracion: float):
+    # Pad ambiental suave y calido con pulso grave lento (sin saltos agudos tipo pitido)
     sample_rate = 22050
     total_samples = int(sample_rate * duracion)
-    beat_sec = 60.0 / 132.0
-    bass_notes = [110.0, 87.31, 130.81, 98.0]
+    bar_sec = 2.0  # cambio de acorde cada 2 segundos, transicion suave
+    chords = [
+        (110.0, 164.81),  # Am (A2 + E3)
+        (87.31, 130.81),  # F  (F2 + C3)
+        (130.81, 196.00), # C  (C3 + G3)
+        (98.00, 146.83),  # G  (G2 + D3)
+    ]
 
     with wave.open(ruta_wav, "w") as wf:
         wf.setnchannels(1)
@@ -404,27 +444,23 @@ def generar_beat_profundo(ruta_wav: str, duracion: float):
             end_idx = min(start_idx + chunk_size, total_samples)
             for i in range(start_idx, end_idx):
                 t = i / sample_rate
-                beat_idx = int(t / beat_sec)
-                bar_idx = (beat_idx // 4) % 4
-                beat_pos = (t % beat_sec) / beat_sec
-                sixteenth_idx = int(t / (beat_sec / 4.0)) % 16
-                sixteenth_pos = (t % (beat_sec / 4.0)) / (beat_sec / 4.0)
+                bar_idx = int(t / bar_sec) % 4
+                bar_pos = (t % bar_sec) / bar_sec
 
-                kick = 0.0
-                if beat_idx % 2 == 0:
-                    kick_env = math.exp(-12.0 * beat_pos)
-                    kick_freq = 55.0 + 65.0 * math.exp(-20.0 * beat_pos)
-                    kick = math.sin(2.0 * math.pi * kick_freq * t) * kick_env * 0.45
+                # Envolvente suave sin ataques bruscos (fade in / fade out en cada acorde)
+                env = math.sin(math.pi * bar_pos) ** 0.6
+                f1, f2 = chords[bar_idx]
 
-                f_bass = bass_notes[bar_idx]
-                pattern = 1.0 if sixteenth_idx in (0, 3, 6, 8, 11, 14) else 0.35
-                bass_env = math.exp(-5.0 * sixteenth_pos) * pattern
-                bass = (
-                    math.sin(2.0 * math.pi * f_bass * t) * 0.38
-                    + math.sin(2.0 * math.pi * (f_bass * 2.0) * t) * 0.18
-                ) * bass_env
+                pad = (
+                    math.sin(2.0 * math.pi * f1 * t) * 0.28
+                    + math.sin(2.0 * math.pi * f2 * t) * 0.16
+                ) * env
 
-                val = max(-0.92, min(0.92, kick + bass))
+                # Pulso de bombo muy suave cada 0.5s
+                beat_pos = (t % 0.5) / 0.5
+                kick = math.sin(2.0 * math.pi * 55.0 * t) * math.exp(-10.0 * beat_pos) * 0.25
+
+                val = max(-0.85, min(0.85, pad + kick))
                 buf.extend(struct.pack("<h", int(val * 32767)))
             wf.writeframes(buf)
 
@@ -466,7 +502,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         generar_subtitulos_ass(palabras, ruta_ass)
 
         ruta_musica = os.path.join(temp_dir, "beat.wav")
-        generar_beat_profundo(ruta_musica, dur_total)
+        generar_fondo_ambiental(ruta_musica, dur_total)
 
         queries = [q.strip() for q in (req.keywords, req.escena1, req.escena2) if q and q.strip()]
         if not queries:
@@ -479,11 +515,14 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         segmentos = []
         for idx, clip_in in enumerate(clips[:num_clips]):
             seg_out = os.path.join(temp_dir, f"seg_{idx}.mp4")
+            # Si se reutiliza un clip, arrancamos 2.5s mas adelante para mostrar otra parte de la toma
+            offset_inicio = 2.5 if clips[:idx].count(clip_in) > 0 else 0.0
             cmd_seg = [
                 "ffmpeg", "-y", "-threads", "1",
+                "-ss", f"{offset_inicio:.2f}",
                 "-stream_loop", "-1", "-i", clip_in,
                 "-t", f"{dur_clip:.3f}",
-                "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,fps=24",
+                "-vf", "crop=iw*0.94:ih*0.94,scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,fps=24",
                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
                 "-pix_fmt", "yuv420p", "-an", seg_out
             ]
@@ -509,7 +548,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
             "-filter_complex",
             "[0:v]scale=1080:1920:flags=bilinear,subtitles=subs.ass:fontsdir=/usr/share/fonts[v];"
             "[1:a]apad=pad_dur=0.25,volume=1.35[voz];"
-            "[2:a]volume=0.35[mus];"
+            "[2:a]volume=0.32[mus];"
             "[voz][mus]amix=inputs=2:duration=first:dropout_transition=0[a]",
             "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
