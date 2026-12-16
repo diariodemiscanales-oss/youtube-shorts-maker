@@ -6,10 +6,8 @@ import wave
 import struct
 import random
 import shutil
-import asyncio
 import tempfile
 import subprocess
-import urllib.parse
 import requests
 import edge_tts
 from fastapi import FastAPI, HTTPException, BackgroundTasks
@@ -18,7 +16,7 @@ from pydantic import BaseModel
 
 app = FastAPI()
 
-PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
+ENV_PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 USER_AGENT = "YouTubeShortsBot/1.0 (https://onrender.com)"
 
 BANNED_TERMS = {
@@ -37,10 +35,10 @@ STOPWORDS_ES = {
     "entre", "hacia", "hasta", "mediante", "para", "por", "segun", "sin",
     "so", "sobre", "tras", "versus", "via", "y", "e", "ni", "o", "u", "pero",
     "mas", "sino", "que", "cual", "quien", "cuyo", "donde", "cuando", "como",
-    "cuanto", "si", "no", "ya", "muy", "tan", "mas", "menos", "este", "esta",
+    "cuanto", "si", "no", "ya", "muy", "tan", "menos", "este", "esta",
     "estos", "estas", "ese", "esa", "esos", "esas", "aquel", "aquella", "su",
     "sus", "mi", "mis", "tu", "tus", "nuestro", "nuestra", "le", "les", "lo",
-    "se", "me", "te", "nos", "es", "son", "fue", "era", "ser", "estar", "esta",
+    "se", "me", "te", "nos", "es", "son", "fue", "era", "ser", "estar",
     "estan", "hay", "tiene", "tienen", "puede", "pueden", "hace", "hacen",
     "todo", "toda", "todos", "todas", "otro", "otra", "otros", "otras", "cada",
     "solo", "tambien", "asi", "aqui", "alli", "ahora", "antes", "despues",
@@ -49,9 +47,13 @@ STOPWORDS_ES = {
 
 
 class VideoRequest(BaseModel):
-    guion: str
-    escena1: str = "nature landscape"
+    texto: str = ""
+    guion: str = ""
+    keywords: str = ""
+    escena1: str = ""
     escena2: str = ""
+    pixabay_key: str = ""
+    voz: str = "es-MX-JorgeNeural"
     titulo: str = "Short"
 
 
@@ -91,13 +93,13 @@ def descargar_streaming(url: str, destino: str, timeout: int = 35) -> bool:
         return False
 
 
-def buscar_pixabay(query: str) -> list[str]:
-    if not PIXABAY_API_KEY or not query:
+def buscar_pixabay(query: str, api_key: str) -> list[str]:
+    if not api_key or not query:
         return []
     urls = []
     try:
         params = {
-            "key": PIXABAY_API_KEY,
+            "key": api_key,
             "q": query,
             "video_type": "film",
             "safesearch": "true",
@@ -216,7 +218,9 @@ def buscar_wikimedia(query: str) -> list[str]:
     return urls
 
 
-def obtener_clips_multifuente(queries: list[str], temp_dir: str, necesarios: int = 3) -> list[str]:
+def obtener_clips_multifuente(
+    queries: list[str], api_key: str, temp_dir: str, necesarios: int = 3
+) -> list[str]:
     candidatos = []
     vistas = set()
 
@@ -224,19 +228,30 @@ def obtener_clips_multifuente(queries: list[str], temp_dir: str, necesarios: int
         q_limpia = re.sub(r"[^a-zA-Z0-9\s]", " ", q).strip()
         if not q_limpia or not texto_es_seguro(q_limpia):
             continue
-        for fuente in (buscar_pixabay, buscar_nasa, buscar_wikimedia):
-            for u in fuente(q_limpia):
+
+        for u in buscar_pixabay(q_limpia, api_key):
+            if u not in vistas:
+                vistas.add(u)
+                candidatos.append(u)
+
+        if len(candidatos) < necesarios * 2:
+            for u in buscar_nasa(q_limpia):
                 if u not in vistas:
                     vistas.add(u)
                     candidatos.append(u)
-            if len(candidatos) >= necesarios * 3:
-                break
+
+        if len(candidatos) < necesarios * 2:
+            for u in buscar_wikimedia(q_limpia):
+                if u not in vistas:
+                    vistas.add(u)
+                    candidatos.append(u)
+
         if len(candidatos) >= necesarios * 3:
             break
 
     if len(candidatos) < necesarios:
         for respaldo in ("deep ocean coral", "night sky stars", "mountain clouds"):
-            for u in buscar_pixabay(respaldo) + buscar_nasa(respaldo):
+            for u in buscar_pixabay(respaldo, api_key) + buscar_nasa(respaldo):
                 if u not in vistas:
                     vistas.add(u)
                     candidatos.append(u)
@@ -329,8 +344,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         f.write(header + "\n".join(eventos) + "\n")
 
 
-async def sintetizar_voz_y_tiempos(texto: str, ruta_audio: str) -> list[dict]:
-    communicate = edge_tts.Communicate(texto, voice="es-MX-JorgeNeural", rate="+8%")
+async def sintetizar_voz_y_tiempos(texto: str, voz: str, ruta_audio: str) -> list[dict]:
+    voz_final = voz.strip() if voz and voz.strip() else "es-MX-JorgeNeural"
+    communicate = edge_tts.Communicate(texto, voice=voz_final, rate="+8%")
     palabras = []
     with open(ruta_audio, "wb") as f:
         async for chunk in communicate.stream():
@@ -351,9 +367,8 @@ def generar_beat_145bpm(ruta_wav: str, duracion: float):
     sample_rate = 22050
     total_samples = int(sample_rate * duracion)
     beat_sec = 60.0 / 145.0
-    step_sec = beat_sec / 4.0  # semicorcheas a 145 BPM
+    step_sec = beat_sec / 4.0
 
-    # Progresion menor energica (Am - F - C - G)
     arp_freqs = [
         [220.0, 261.63, 329.63, 440.0],
         [174.61, 220.0, 261.63, 349.23],
@@ -378,19 +393,16 @@ def generar_beat_145bpm(ruta_wav: str, duracion: float):
                 step_in_step = (t % step_sec) / step_sec
                 beat_pos = (t % beat_sec) / beat_sec
 
-                # Arpegio rapido
                 f_arp = arp_freqs[bar_idx][step_idx % 4]
                 env_arp = math.exp(-5.5 * step_in_step)
                 arp = math.sin(2.0 * math.pi * f_arp * t) * env_arp * 0.22
 
-                # Bajo ritmico con punch audible en altavoz de celular (armonicos)
                 f_bass = bass_freqs[bar_idx]
                 env_bass = math.exp(-3.2 * ((t % (beat_sec / 2.0)) / (beat_sec / 2.0)))
                 bass_fund = math.sin(2.0 * math.pi * f_bass * t)
                 bass_harm = 0.45 * math.sin(2.0 * math.pi * (f_bass * 2.0) * t)
                 bass = (bass_fund + bass_harm) * env_bass * 0.34
 
-                # Pulso de bombo sutil en cada negra
                 kick_env = math.exp(-18.0 * beat_pos)
                 kick_freq = 55.0 + 75.0 * math.exp(-25.0 * beat_pos)
                 kick = math.sin(2.0 * math.pi * kick_freq * t) * kick_env * 0.28
@@ -416,16 +428,18 @@ def health():
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
-    guion = req.guion.strip()
+    guion = (req.texto or req.guion).strip()
     if not guion:
         raise HTTPException(status_code=400, detail="El guion esta vacio.")
+
+    api_key = req.pixabay_key.strip() if req.pixabay_key and req.pixabay_key.strip() else ENV_PIXABAY_KEY
 
     temp_dir = tempfile.mkdtemp(prefix="short_")
     try:
         ruta_voz = os.path.join(temp_dir, "voz.mp3")
-        palabras = await sintetizar_voz_y_tiempos(guion, ruta_voz)
+        palabras = await sintetizar_voz_y_tiempos(guion, req.voz, ruta_voz)
         dur_voz = obtener_duracion_audio(ruta_voz)
-        dur_total = dur_voz + 0.45  # margen final anti-corte
+        dur_total = dur_voz + 0.45
 
         ruta_ass = os.path.join(temp_dir, "subs.ass")
         generar_subtitulos_ass(palabras, ruta_ass)
@@ -433,10 +447,10 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         ruta_musica = os.path.join(temp_dir, "beat.wav")
         generar_beat_145bpm(ruta_musica, dur_total)
 
-        queries = [q.strip() for q in (req.escena1, req.escena2) if q and q.strip()]
+        queries = [q.strip() for q in (req.keywords, req.escena1, req.escena2) if q and q.strip()]
         if not queries:
             queries = ["nature wildlife"]
-        clips = obtener_clips_multifuente(queries, temp_dir, necesarios=3)
+        clips = obtener_clips_multifuente(queries, api_key, temp_dir, necesarios=3)
 
         dur_clip = dur_total / 3.0
         segmentos = []
