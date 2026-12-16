@@ -1,9 +1,15 @@
 import os
 import re
 import gc
-import uuid
+import math
+import wave
+import struct
 import random
+import shutil
+import asyncio
+import tempfile
 import subprocess
+import urllib.parse
 import requests
 import edge_tts
 from fastapi import FastAPI, HTTPException, BackgroundTasks
@@ -12,269 +18,476 @@ from pydantic import BaseModel
 
 app = FastAPI()
 
-BANNED_TAGS = {
-    "car", "cars", "rally", "man", "men", "woman", "women",
-    "person", "people", "face", "portrait", "selfie", "girl", "boy",
-    "crowd", "human", "pool", "swimmer", "swimming pool", "athlete",
-    "animation", "cartoon", "3d", "illustration", "drawing", "christmas", "santa",
-    "gun", "guns", "pistol", "pistols", "weapon", "weapons", "rifle", "revolver",
-    "bullet", "bullets", "firearm", "shoot", "shooting", "military", "soldier", "war"
+PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
+USER_AGENT = "YouTubeShortsBot/1.0 (https://onrender.com)"
+
+BANNED_TERMS = {
+    "weapon", "weapons", "gun", "guns", "rifle", "pistol", "bullet", "shoot",
+    "shooting", "war", "military", "army", "soldier", "blood", "gore", "kill",
+    "killing", "murder", "dead", "death", "cartoon", "animation", "animated",
+    "anime", "3d", "cgi", "render", "illustration", "vector", "drawing",
+    "person", "people", "man", "men", "woman", "women", "girl", "boy",
+    "child", "children", "kid", "kids", "human", "face", "portrait", "crowd",
+    "selfie", "couple", "family", "baby", "hand", "hands", "finger", "body"
 }
 
 STOPWORDS_ES = {
-    "EL", "LA", "LOS", "LAS", "UN", "UNA", "UNOS", "UNAS", "DE", "DEL",
-    "AL", "A", "EN", "CON", "POR", "PARA", "SIN", "SOBRE", "ENTRE", "QUE",
-    "COMO", "CUANDO", "DONDE", "QUIEN", "CUAL", "SU", "SUS", "TU", "TUS",
-    "MI", "MIS", "SE", "LE", "LES", "LO", "NOS", "ES", "SON", "ERA", "FUE",
-    "ESTA", "ESTÁ", "ESTAN", "ESTÁN", "TIENE", "TIENEN", "PUEDE", "PUEDEN",
-    "HACE", "HACEN", "MAS", "MÁS", "PERO", "AUNQUE", "PORQUE", "ASI", "ASÍ",
-    "ADEMAS", "ADEMÁS", "SOLO", "SÓLO", "MUY", "TAN", "SI", "SÍ", "NO", "NI", "O", "Y", "E", "U"
+    "el", "la", "los", "las", "un", "una", "unos", "unas", "de", "del", "al",
+    "a", "ante", "bajo", "cabe", "con", "contra", "desde", "durante", "en",
+    "entre", "hacia", "hasta", "mediante", "para", "por", "segun", "sin",
+    "so", "sobre", "tras", "versus", "via", "y", "e", "ni", "o", "u", "pero",
+    "mas", "sino", "que", "cual", "quien", "cuyo", "donde", "cuando", "como",
+    "cuanto", "si", "no", "ya", "muy", "tan", "mas", "menos", "este", "esta",
+    "estos", "estas", "ese", "esa", "esos", "esas", "aquel", "aquella", "su",
+    "sus", "mi", "mis", "tu", "tus", "nuestro", "nuestra", "le", "les", "lo",
+    "se", "me", "te", "nos", "es", "son", "fue", "era", "ser", "estar", "esta",
+    "estan", "hay", "tiene", "tienen", "puede", "pueden", "hace", "hacen",
+    "todo", "toda", "todos", "todas", "otro", "otra", "otros", "otras", "cada",
+    "solo", "tambien", "asi", "aqui", "alli", "ahora", "antes", "despues",
+    "sabias", "dato", "curioso", "increible", "realmente", "verdad"
 }
 
+
 class VideoRequest(BaseModel):
-    texto: str
-    keywords: str
-    pixabay_key: str
-    voz: str = "es-MX-JorgeNeural"
+    guion: str
+    escena1: str = "nature landscape"
+    escena2: str = ""
+    titulo: str = "Short"
 
-def format_ass_time(ms):
-    cs = max(0, int(ms / 10))
-    s, cs = divmod(cs, 100)
-    m, s = divmod(s, 60)
-    h, m = divmod(m, 60)
-    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
-def limpiar_archivos(rutas):
-    for ruta in rutas:
-        try:
-            if ruta and os.path.exists(ruta):
-                os.remove(ruta)
-        except Exception:
-            pass
-    gc.collect()
+def limpiar_directorio(ruta: str):
+    try:
+        shutil.rmtree(ruta, ignore_errors=True)
+    finally:
+        gc.collect()
 
-def formatear_dos_colores(palabras):
-    mayus = [w.upper() for w in palabras]
-    candidatas = []
-    for i, w in enumerate(mayus):
-        limpia = re.sub(r'\W+', '', w)
-        if len(limpia) >= 5 and limpia not in STOPWORDS_ES:
-            candidatas.append((len(limpia), i))
 
-    if not candidatas:
-        return " ".join(mayus)
+def texto_es_seguro(texto: str) -> bool:
+    if not texto:
+        return True
+    palabras = set(re.findall(r"[a-z0-9]+", texto.lower()))
+    return len(palabras.intersection(BANNED_TERMS)) == 0
 
-    _, idx_clave = max(candidatas, key=lambda x: x[0])
-    resultado = []
-    for i, w in enumerate(mayus):
-        if i == idx_clave:
-            resultado.append(r"{\c&H0000E5FF&}" + w + r"{\c&H00FFFFFF&}")
+
+def descargar_streaming(url: str, destino: str, timeout: int = 35) -> bool:
+    headers = {"User-Agent": USER_AGENT}
+    try:
+        with requests.get(url, headers=headers, stream=True, timeout=timeout) as r:
+            if r.status_code != 200:
+                return False
+            ctype = r.headers.get("Content-Type", "").lower()
+            if "text/html" in ctype or "application/json" in ctype:
+                return False
+            total = 0
+            with open(destino, "wb") as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+                        total += len(chunk)
+                        if total > 45 * 1024 * 1024:
+                            return False
+        return os.path.exists(destino) and os.path.getsize(destino) > 150_000
+    except Exception:
+        return False
+
+
+def buscar_pixabay(query: str) -> list[str]:
+    if not PIXABAY_API_KEY or not query:
+        return []
+    urls = []
+    try:
+        params = {
+            "key": PIXABAY_API_KEY,
+            "q": query,
+            "video_type": "film",
+            "safesearch": "true",
+            "per_page": 15,
+            "min_width": 720,
+        }
+        r = requests.get("https://pixabay.com", params=params, timeout=12)
+        if r.status_code != 200:
+            return []
+        hits = r.json().get("hits", [])
+        random.shuffle(hits)
+        for hit in hits:
+            tags = hit.get("tags", "")
+            if not texto_es_seguro(tags):
+                continue
+            videos = hit.get("videos", {})
+            for calidad in ("medium", "small", "large"):
+                v_url = videos.get(calidad, {}).get("url")
+                if v_url:
+                    urls.append(v_url)
+                    break
+    except Exception:
+        pass
+    return urls
+
+
+def buscar_nasa(query: str) -> list[str]:
+    if not query:
+        return []
+    urls = []
+    try:
+        r = requests.get(
+            "https://nasa.gov",
+            params={"q": query, "media_type": "video"},
+            headers={"User-Agent": USER_AGENT},
+            timeout=12,
+        )
+        if r.status_code != 200:
+            return []
+        items = r.json().get("collection", {}).get("items", [])[:6]
+        random.shuffle(items)
+        for item in items:
+            data = (item.get("data") or [{}])[0]
+            meta = f"{data.get('title', '')} {data.get('description', '')}"
+            if not texto_es_seguro(meta):
+                continue
+            href = item.get("href")
+            if not href:
+                continue
+            ar = requests.get(href, headers={"User-Agent": USER_AGENT}, timeout=10)
+            if ar.status_code != 200:
+                continue
+            archivos = ar.json()
+            elegido = next(
+                (u for u in archivos if isinstance(u, str) and u.endswith("~medium.mp4")),
+                None,
+            )
+            if not elegido:
+                elegido = next(
+                    (
+                        u
+                        for u in archivos
+                        if isinstance(u, str)
+                        and u.endswith(".mp4")
+                        and "~orig" not in u
+                        and "~large" not in u
+                    ),
+                    None,
+                )
+            if elegido:
+                urls.append(elegido)
+                if len(urls) >= 3:
+                    break
+    except Exception:
+        pass
+    return urls
+
+
+def buscar_wikimedia(query: str) -> list[str]:
+    if not query:
+        return []
+    urls = []
+    try:
+        params = {
+            "action": "query",
+            "format": "json",
+            "generator": "search",
+            "gsrsearch": f"filetype:video {query}",
+            "gsrnamespace": 6,
+            "gsrlimit": 10,
+            "prop": "imageinfo",
+            "iiprop": "url|size|mime",
+        }
+        r = requests.get(
+            "https://wikimedia.org",
+            params=params,
+            headers={"User-Agent": USER_AGENT},
+            timeout=12,
+        )
+        if r.status_code != 200:
+            return []
+        pages = list(r.json().get("query", {}).get("pages", {}).values())
+        random.shuffle(pages)
+        for page in pages:
+            title = page.get("title", "")
+            if not texto_es_seguro(title):
+                continue
+            info = (page.get("imageinfo") or [{}])[0]
+            mime = info.get("mime", "")
+            size = info.get("size", 0)
+            v_url = info.get("url", "")
+            if ("video/" in mime) and v_url and 200_000 <= size <= 40_000_000:
+                urls.append(v_url)
+    except Exception:
+        pass
+    return urls
+
+
+def obtener_clips_multifuente(queries: list[str], temp_dir: str, necesarios: int = 3) -> list[str]:
+    candidatos = []
+    vistas = set()
+
+    for q in queries:
+        q_limpia = re.sub(r"[^a-zA-Z0-9\s]", " ", q).strip()
+        if not q_limpia or not texto_es_seguro(q_limpia):
+            continue
+        for fuente in (buscar_pixabay, buscar_nasa, buscar_wikimedia):
+            for u in fuente(q_limpia):
+                if u not in vistas:
+                    vistas.add(u)
+                    candidatos.append(u)
+            if len(candidatos) >= necesarios * 3:
+                break
+        if len(candidatos) >= necesarios * 3:
+            break
+
+    if len(candidatos) < necesarios:
+        for respaldo in ("deep ocean coral", "night sky stars", "mountain clouds"):
+            for u in buscar_pixabay(respaldo) + buscar_nasa(respaldo):
+                if u not in vistas:
+                    vistas.add(u)
+                    candidatos.append(u)
+
+    descargados = []
+    for idx, url in enumerate(candidatos):
+        if len(descargados) >= necesarios:
+            break
+        destino = os.path.join(temp_dir, f"raw_{idx}.mp4")
+        if descargar_streaming(url, destino):
+            descargados.append(destino)
+
+    if not descargados:
+        raise HTTPException(status_code=502, detail="No se pudieron descargar clips validos.")
+
+    while len(descargados) < necesarios:
+        descargados.append(descargados[len(descargados) % len(descargados)])
+
+    return descargados
+
+
+def formato_tiempo_ass(segundos: float) -> str:
+    segundos = max(0.0, segundos)
+    h = int(segundos // 3600)
+    m = int((segundos % 3600) // 60)
+    s = segundos % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def es_palabra_clave(palabra: str) -> bool:
+    limpia = re.sub(r"[^\wáéíóúüñÁÉÍÓÚÜÑ]", "", palabra).lower()
+    if len(limpia) < 5:
+        return False
+    return limpia not in STOPWORDS_ES
+
+
+def generar_subtitulos_ass(palabras_tiempos: list[dict], ruta_ass: str):
+    header = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Montserrat,35,&H00FFFFFF,&H0000E5FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,70,70,215,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    bloques = []
+    grupo = []
+    chars_acumulados = 0
+
+    for item in palabras_tiempos:
+        w = item["word"].strip()
+        if not w:
+            continue
+        if grupo and (len(grupo) >= 3 or chars_acumulados + len(w) > 22):
+            bloques.append(grupo)
+            grupo = []
+            chars_acumulados = 0
+        grupo.append(item)
+        chars_acumulados += len(w) + 1
+    if grupo:
+        bloques.append(grupo)
+
+    eventos = []
+    for i, b in enumerate(bloques):
+        inicio = b[0]["start"]
+        if i + 1 < len(bloques):
+            fin = max(b[-1]["end"], bloques[i + 1][0]["start"])
         else:
-            resultado.append(w)
-    return " ".join(resultado)
+            fin = b[-1]["end"] + 0.35
+
+        partes = []
+        for token in b:
+            txt = token["word"].replace("{", "").replace("}", "")
+            if es_palabra_clave(txt):
+                partes.append(r"{\c&H00E5FF&}" + txt + r"{\c&HFFFFFF&}")
+            else:
+                partes.append(txt)
+        linea = " ".join(partes)
+        eventos.append(
+            f"Dialogue: 0,{formato_tiempo_ass(inicio)},{formato_tiempo_ass(fin)},Default,,0,0,0,,{linea}"
+        )
+
+    with open(ruta_ass, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(eventos) + "\n")
+
+
+async def sintetizar_voz_y_tiempos(texto: str, ruta_audio: str) -> list[dict]:
+    communicate = edge_tts.Communicate(texto, voice="es-MX-JorgeNeural", rate="+8%")
+    palabras = []
+    with open(ruta_audio, "wb") as f:
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                f.write(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                inicio = chunk["offset"] / 10_000_000.0
+                duracion = chunk["duration"] / 10_000_000.0
+                palabras.append({
+                    "word": chunk["text"],
+                    "start": inicio,
+                    "end": inicio + duracion,
+                })
+    return palabras
+
+
+def generar_beat_145bpm(ruta_wav: str, duracion: float):
+    sample_rate = 22050
+    total_samples = int(sample_rate * duracion)
+    beat_sec = 60.0 / 145.0
+    step_sec = beat_sec / 4.0  # semicorcheas a 145 BPM
+
+    # Progresion menor energica (Am - F - C - G)
+    arp_freqs = [
+        [220.0, 261.63, 329.63, 440.0],
+        [174.61, 220.0, 261.63, 349.23],
+        [261.63, 329.63, 392.0, 523.25],
+        [196.0, 246.94, 293.66, 392.0],
+    ]
+    bass_freqs = [110.0, 87.31, 130.81, 98.0]
+
+    with wave.open(ruta_wav, "w") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+
+        chunk_size = 4096
+        for start_idx in range(0, total_samples, chunk_size):
+            buf = bytearray()
+            end_idx = min(start_idx + chunk_size, total_samples)
+            for i in range(start_idx, end_idx):
+                t = i / sample_rate
+                step_idx = int(t / step_sec)
+                bar_idx = (step_idx // 16) % 4
+                step_in_step = (t % step_sec) / step_sec
+                beat_pos = (t % beat_sec) / beat_sec
+
+                # Arpegio rapido
+                f_arp = arp_freqs[bar_idx][step_idx % 4]
+                env_arp = math.exp(-5.5 * step_in_step)
+                arp = math.sin(2.0 * math.pi * f_arp * t) * env_arp * 0.22
+
+                # Bajo ritmico con punch audible en altavoz de celular (armonicos)
+                f_bass = bass_freqs[bar_idx]
+                env_bass = math.exp(-3.2 * ((t % (beat_sec / 2.0)) / (beat_sec / 2.0)))
+                bass_fund = math.sin(2.0 * math.pi * f_bass * t)
+                bass_harm = 0.45 * math.sin(2.0 * math.pi * (f_bass * 2.0) * t)
+                bass = (bass_fund + bass_harm) * env_bass * 0.34
+
+                # Pulso de bombo sutil en cada negra
+                kick_env = math.exp(-18.0 * beat_pos)
+                kick_freq = 55.0 + 75.0 * math.exp(-25.0 * beat_pos)
+                kick = math.sin(2.0 * math.pi * kick_freq * t) * kick_env * 0.28
+
+                val = max(-0.95, min(0.95, arp + bass + kick))
+                buf.extend(struct.pack("<h", int(val * 32767)))
+            wf.writeframes(buf)
+
+
+def obtener_duracion_audio(ruta_audio: str) -> float:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", ruta_audio
+    ]
+    out = subprocess.check_output(cmd, text=True).strip()
+    return float(out)
+
 
 @app.get("/")
-def home():
-    return {"status": "Servidor Render listo (Sujeto Exacto + Arpegio Rapido 145 BPM)"}
+def health():
+    return {"status": "ok", "sources": ["pixabay", "nasa", "wikimedia"]}
+
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
-    uid = str(uuid.uuid4())[:8]
-    raw_audio = f"/tmp/raw_audio_{uid}.mp3"
-    final_audio = f"/tmp/final_audio_{uid}.m4a"
-    ass_path = f"/tmp/subs_{uid}.ass"
-    list_path = f"/tmp/list_{uid}.txt"
-    out_path = f"/tmp/out_{uid}.mp4"
-    clip_paths = []
-    archivos_temporales = [raw_audio, final_audio, ass_path, list_path, out_path]
+    guion = req.guion.strip()
+    if not guion:
+        raise HTTPException(status_code=400, detail="El guion esta vacio.")
 
+    temp_dir = tempfile.mkdtemp(prefix="short_")
     try:
-        api_key = req.pixabay_key.strip()
-        if not api_key or len(api_key) < 10:
-            raise RuntimeError("pixabay_key invalida o vacia")
+        ruta_voz = os.path.join(temp_dir, "voz.mp3")
+        palabras = await sintetizar_voz_y_tiempos(guion, ruta_voz)
+        dur_voz = obtener_duracion_audio(ruta_voz)
+        dur_total = dur_voz + 0.45  # margen final anti-corte
 
-        communicate = edge_tts.Communicate(req.texto, req.voz, rate="+8%")
-        sentence_chunks = []
-        with open(raw_audio, "wb") as audio_file:
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    audio_file.write(chunk["data"])
-                elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
-                    start_ms = chunk["offset"] / 10000
-                    dur_ms = chunk["duration"] / 10000
-                    sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
-        gc.collect()
+        ruta_ass = os.path.join(temp_dir, "subs.ass")
+        generar_subtitulos_ass(palabras, ruta_ass)
 
-        has_subs = False
-        if sentence_chunks:
-            has_subs = True
-            ass_header = (
-                "[Script Info]\n"
-                "ScriptType: v4.00+\n"
-                "PlayResX: 540\n"
-                "PlayResY: 960\n\n"
-                "[V4+ Styles]\n"
-                "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-                "Style: Default,Montserrat,35,&H00FFFFFF,&H0000E5FF,&H00000000,&H90000000,-1,0,0,0,100,100,1.0,0,1,3.5,1,2,25,25,215,1\n\n"
-                "[Events]\n"
-                "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-            )
-            with open(ass_path, "w", encoding="utf-8") as f:
-                f.write(ass_header)
-                for s_start, s_dur, s_text in sentence_chunks:
-                    clauses = [c.strip() for c in re.split(r'[.,;:!?¿¡]+', s_text) if c.strip()]
-                    if not clauses:
-                        continue
-                    total_chars = sum(len(c) for c in clauses)
-                    curr = s_start
-                    for clause in clauses:
-                        c_dur = (s_dur * 0.94) * (len(clause) / max(1, total_chars))
-                        words = clause.split()
-                        groups = [words[i:i+3] for i in range(0, len(words), 3)]
-                        g_chars = sum(sum(len(w) for w in g) for g in groups)
-                        g_curr = curr
-                        for g in groups:
-                            g_dur = c_dur * (sum(len(w) for w in g) / max(1, g_chars))
-                            t_start = format_ass_time(g_curr)
-                            t_end = format_ass_time(g_curr + g_dur)
-                            text_chunk = formatear_dos_colores(g)
-                            anim = r"{\fscx88\fscy88\t(0,65,\fscx100\fscy100)}" + text_chunk
-                            f.write(f"Dialogue: 0,{t_start},{t_end},Default,,0,0,0,,{anim}\n")
-                            g_curr += g_dur
-                        curr += c_dur
-        gc.collect()
+        ruta_musica = os.path.join(temp_dir, "beat.wav")
+        generar_beat_145bpm(ruta_musica, dur_total)
 
-        # Arpegio electrónico rápido (notas cada 0.14s = ~145 BPM) + bajo rítmico
-        filtro_audio = (
-            "aevalsrc='0.38*sin(2*PI*t*(261.63*(lt(mod(t,0.56),0.14))+329.63*(gte(mod(t,0.56),0.14)*lt(mod(t,0.56),0.28))+392.00*(gte(mod(t,0.56),0.28)*lt(mod(t,0.56),0.42))+523.25*(gte(mod(t,0.56),0.42))))*exp(-9*mod(t,0.14))+0.30*sin(2*PI*130.81*t)*exp(-6*mod(t,0.28))':s=44100:d=60[arp];"
-            "[arp]lowpass=f=2600,volume=0.25[m];"
-            "[0:a]volume=1.18[v];"
-            "[v][m]amix=inputs=2:duration=first[out]"
-        )
-        subprocess.run([
-            "ffmpeg", "-y", "-threads", "1",
-            "-i", raw_audio,
-            "-filter_complex", filtro_audio,
-            "-map", "[out]",
-            "-c:a", "aac", "-b:a", "128k",
-            final_audio
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.remove(raw_audio)
-        gc.collect()
+        queries = [q.strip() for q in (req.escena1, req.escena2) if q and q.strip()]
+        if not queries:
+            queries = ["nature wildlife"]
+        clips = obtener_clips_multifuente(queries, temp_dir, necesarios=3)
 
-        query = req.keywords.strip().lower()
-        palabras_q = [p for p in query.split() if p not in BANNED_TAGS]
-        query_limpia = " ".join(palabras_q) if palabras_q else "nature ocean"
-        # Usar la PRIMERA palabra (el sujeto, ej. 'axolotl') o todas las palabras en los tags
-        sujeto_principal = palabras_q[0] if palabras_q else query_limpia
-
-        api_endpoint = "https://pixabay.com" + "/api/videos/"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Accept": "application/json"
-        }
-        hits_estrictos = []
-        seen_ids = set()
-
-        q_list = [query_limpia]
-        if sujeto_principal and sujeto_principal != query_limpia:
-            q_list.append(sujeto_principal)
-
-        for q_try in q_list:
-            if len(hits_estrictos) >= 10:
-                break
-            r = requests.get(
-                api_endpoint,
-                params={"key": api_key, "q": q_try, "per_page": 35, "order": "popular", "video_type": "film", "safesearch": "true"},
-                headers=headers,
-                timeout=15
-            )
-            if r.status_code == 200:
-                for h in r.json().get("hits", []):
-                    if h["id"] in seen_ids:
-                        continue
-                    tags_raw = h.get("tags", "").lower()
-                    tags_set = {t.strip() for t in tags_raw.split(",")}
-                    if tags_set & BANNED_TAGS:
-                        continue
-                    # Exigir que el sujeto exacto (o la frase) esté en los tags
-                    if sujeto_principal and sujeto_principal in tags_raw:
-                        seen_ids.add(h["id"])
-                        hits_estrictos.append(h)
-
-        total_encontrados = len(hits_estrictos)
-        duracion_corte = "2.4" if total_encontrados >= 9 else ("3.2" if total_encontrados >= 6 else "4.5")
-
-        for idx, hit in enumerate(hits_estrictos[:10]):
-            videos = hit.get("videos", {})
-            v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url")
-            if not v_url:
-                continue
-
-            raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
-            with requests.get(v_url, headers=headers, stream=True, timeout=20) as r_vid:
-                if r_vid.status_code != 200:
-                    continue
-                with open(raw_clip, "wb") as f:
-                    for chunk in r_vid.iter_content(chunk_size=65536):
-                        f.write(chunk)
-
-            if not os.path.exists(raw_clip) or os.path.getsize(raw_clip) < 15000:
-                if os.path.exists(raw_clip):
-                    os.remove(raw_clip)
-                continue
-
-            norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
-            res = subprocess.run([
-                "ffmpeg", "-y", "-threads", "1", "-t", duracion_corte, "-i", raw_clip,
-                "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p",
-                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", norm_clip
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-            if res.returncode == 0 and os.path.exists(norm_clip) and os.path.getsize(norm_clip) > 5000:
-                clip_paths.append(norm_clip)
-                archivos_temporales.append(norm_clip)
-
-            os.remove(raw_clip)
-            gc.collect()
-
-        if not clip_paths:
-            raise RuntimeError("No se encontraron clips seguros en Pixabay para ese sujeto.")
-
-        random.shuffle(clip_paths)
-        with open(list_path, "w", encoding="utf-8") as f:
-            for cp in clip_paths:
-                f.write(f"file '{cp}'\n")
-
-        try:
-            cmd = [
+        dur_clip = dur_total / 3.0
+        segmentos = []
+        for idx, clip_in in enumerate(clips[:3]):
+            seg_out = os.path.join(temp_dir, f"seg_{idx}.mp4")
+            cmd_seg = [
                 "ffmpeg", "-y", "-threads", "1",
-                "-f", "concat", "-safe", "0", "-i", list_path,
-                "-i", final_audio
+                "-stream_loop", "-1", "-i", clip_in,
+                "-t", f"{dur_clip:.3f}",
+                "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1,fps=24",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                "-pix_fmt", "yuv420p", "-an", seg_out
             ]
-            if has_subs:
-                cmd.extend(["-vf", f"ass='{ass_path}'"])
-            cmd.extend([
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-                "-c:a", "copy",
-                "-shortest", "-movflags", "+faststart", out_path
-            ])
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            subprocess.run([
-                "ffmpeg", "-y", "-threads", "1",
-                "-f", "concat", "-safe", "0", "-i", list_path,
-                "-i", final_audio,
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
-                "-c:a", "copy",
-                "-shortest", "-movflags", "+faststart", out_path
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(cmd_seg, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            segmentos.append(seg_out)
+
+        lista_concat = os.path.join(temp_dir, "concat.txt")
+        with open(lista_concat, "w", encoding="utf-8") as f:
+            for s in segmentos:
+                f.write(f"file '{s}'\n")
+
+        video_base = os.path.join(temp_dir, "base.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-threads", "1", "-f", "concat", "-safe", "0", "-i", lista_concat, "-c", "copy", video_base],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        video_final = os.path.join(temp_dir, "short_final.mp4")
+        ass_escaped = ruta_ass.replace("\\", "/").replace(":", "\\:")
+        cmd_final = [
+            "ffmpeg", "-y", "-threads", "1",
+            "-i", video_base,
+            "-i", ruta_voz,
+            "-i", ruta_musica,
+            "-filter_complex",
+            f"[0:v]scale=1080:1920:flags=bilinear,ass='{ass_escaped}'[v];"
+            f"[1:a]apad=pad_dur=0.45,volume=1.35[voz];"
+            f"[2:a]volume=0.22[mus];"
+            f"[voz][mus]amix=inputs=2:duration=first:dropout_transition=0[a]",
+            "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+            "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart",
+            video_final
+        ]
+        subprocess.run(cmd_final, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         gc.collect()
-        background_tasks.add_task(limpiar_archivos, archivos_temporales)
-
-        return FileResponse(out_path, media_type="video/mp4", filename=f"short_{uid}.mp4")
+        background_tasks.add_task(limpiar_directorio, temp_dir)
+        return FileResponse(video_final, media_type="video/mp4", filename="short.mp4")
 
     except Exception as e:
-        limpiar_archivos(archivos_temporales)
+        limpiar_directorio(temp_dir)
         raise HTTPException(status_code=500, detail=str(e))
