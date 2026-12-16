@@ -75,7 +75,7 @@ def formatear_dos_colores(palabras):
 
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo (Rapido 512MB Safe)"}
+    return {"status": "Servidor Render listo (Sujeto Exacto + Arpegio Rapido 145 BPM)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -144,9 +144,10 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                         curr += c_dur
         gc.collect()
 
+        # Arpegio electrónico rápido (notas cada 0.14s = ~145 BPM) + bajo rítmico
         filtro_audio = (
-            "aevalsrc='0.35*sin(2*PI*t*(220*(lt(mod(t,0.88),0.22))+261.63*(gte(mod(t,0.88),0.22)*lt(mod(t,0.88),0.44))+329.63*(gte(mod(t,0.88),0.44)*lt(mod(t,0.88),0.66))+392.00*(gte(mod(t,0.88),0.66))))*exp(-6*mod(t,0.22))+0.25*sin(2*PI*110*t)*exp(-4*mod(t,0.44))':s=44100:d=60[arp];"
-            "[arp]lowpass=f=2200,volume=0.22[m];"
+            "aevalsrc='0.38*sin(2*PI*t*(261.63*(lt(mod(t,0.56),0.14))+329.63*(gte(mod(t,0.56),0.14)*lt(mod(t,0.56),0.28))+392.00*(gte(mod(t,0.56),0.28)*lt(mod(t,0.56),0.42))+523.25*(gte(mod(t,0.56),0.42))))*exp(-9*mod(t,0.14))+0.30*sin(2*PI*130.81*t)*exp(-6*mod(t,0.28))':s=44100:d=60[arp];"
+            "[arp]lowpass=f=2600,volume=0.25[m];"
             "[0:a]volume=1.18[v];"
             "[v][m]amix=inputs=2:duration=first[out]"
         )
@@ -164,7 +165,8 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         query = req.keywords.strip().lower()
         palabras_q = [p for p in query.split() if p not in BANNED_TAGS]
         query_limpia = " ".join(palabras_q) if palabras_q else "nature ocean"
-        sujeto_principal = palabras_q[-1] if len(palabras_q) > 1 else query_limpia
+        # Usar la PRIMERA palabra (el sujeto, ej. 'axolotl') o todas las palabras en los tags
+        sujeto_principal = palabras_q[0] if palabras_q else query_limpia
 
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {
@@ -195,6 +197,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     tags_set = {t.strip() for t in tags_raw.split(",")}
                     if tags_set & BANNED_TAGS:
                         continue
+                    # Exigir que el sujeto exacto (o la frase) esté en los tags
                     if sujeto_principal and sujeto_principal in tags_raw:
                         seen_ids.add(h["id"])
                         hits_estrictos.append(h)
