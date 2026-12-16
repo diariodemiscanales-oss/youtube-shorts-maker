@@ -502,6 +502,9 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         background_tasks.add_task(limpiar_directorio, temp_dir)
         return FileResponse(video_final, media_type="video/mp4", filename="short.mp4")
 
+    except HTTPException:
+        limpiar_directorio(temp_dir)
+        raise
     except Exception as e:
         limpiar_directorio(temp_dir)
         raise HTTPException(status_code=500, detail=str(e))
