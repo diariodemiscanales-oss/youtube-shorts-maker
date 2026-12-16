@@ -16,7 +16,9 @@ BANNED_TAGS = {
     "car", "cars", "rally", "man", "men", "woman", "women",
     "person", "people", "face", "portrait", "selfie", "girl", "boy",
     "crowd", "human", "pool", "swimmer", "swimming pool", "athlete",
-    "animation", "cartoon", "3d", "illustration", "drawing", "christmas", "santa"
+    "animation", "cartoon", "3d", "illustration", "drawing", "christmas", "santa",
+    "gun", "guns", "pistol", "pistols", "weapon", "weapons", "rifle", "revolver",
+    "bullet", "bullets", "firearm", "shoot", "shooting", "military", "soldier", "war"
 }
 
 STOPWORDS_ES = {
@@ -73,7 +75,7 @@ def formatear_dos_colores(palabras):
 
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo (Cero Repeticiones + Sin Animaciones)"}
+    return {"status": "Servidor Render listo (Filtro Armas + Visuales Seguros)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -160,7 +162,10 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         gc.collect()
 
         query = req.keywords.strip().lower()
-        sujeto_principal = query.split()[0] if query else ""
+        palabras_q = [p for p in query.split() if p not in BANNED_TAGS]
+        query_limpia = " ".join(palabras_q) if palabras_q else "nature ocean"
+        sujeto_principal = palabras_q[-1] if len(palabras_q) > 1 else query_limpia
+
         api_endpoint = "https://pixabay.com" + "/api/videos/"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -169,16 +174,16 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
         hits_estrictos = []
         seen_ids = set()
 
-        q_list = [query]
-        if sujeto_principal and sujeto_principal != query:
+        q_list = [query_limpia]
+        if sujeto_principal and sujeto_principal != query_limpia:
             q_list.append(sujeto_principal)
 
         for q_try in q_list:
-            if len(hits_estrictos) >= 14:
+            if len(hits_estrictos) >= 12:
                 break
             r = requests.get(
                 api_endpoint,
-                params={"key": api_key, "q": q_try, "per_page": 40, "order": "popular", "video_type": "film"},
+                params={"key": api_key, "q": q_try, "per_page": 40, "order": "popular", "video_type": "film", "safesearch": "true"},
                 headers=headers,
                 timeout=15
             )
@@ -194,11 +199,10 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                         seen_ids.add(h["id"])
                         hits_estrictos.append(h)
 
-        # Ajustar duración de corte según cantidad de videos únicos encontrados para no repetir nunca
         total_encontrados = len(hits_estrictos)
         duracion_corte = "2.2" if total_encontrados >= 10 else ("3.2" if total_encontrados >= 6 else "4.5")
 
-        for idx, hit in enumerate(hits_estrictos[:14]):
+        for idx, hit in enumerate(hits_estrictos[:12]):
             videos = hit.get("videos", {})
             v_url = videos.get("small", {}).get("url") or videos.get("medium", {}).get("url")
             if not v_url:
@@ -218,7 +222,6 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                 continue
 
             norm_clip = f"/tmp/norm_{uid}_{idx}.mp4"
-            # Zoom suave dinámico para dar movimiento continuo sin repetir planos
             vf_filter = (
                 "scale=620:1102:force_original_aspect_ratio=increase,"
                 "zoompan=z='min(zoom+0.0012,1.12)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=540x960:fps=24,"
@@ -238,9 +241,8 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
             gc.collect()
 
         if not clip_paths:
-            raise RuntimeError("No se encontraron clips reales en Pixabay para ese sujeto.")
+            raise RuntimeError("No se encontraron clips seguros en Pixabay para ese sujeto.")
 
-        # Mezclar orden una sola vez sin repetir clips
         random.shuffle(clip_paths)
         with open(list_path, "w", encoding="utf-8") as f:
             for cp in clip_paths:
