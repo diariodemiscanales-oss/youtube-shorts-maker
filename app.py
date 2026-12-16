@@ -17,7 +17,11 @@ from pydantic import BaseModel
 app = FastAPI()
 
 ENV_PIXABAY_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
-USER_AGENT = "YouTubeShortsBot/1.0 (https://onrender.com)"
+USER_AGENT = "YouTubeShortsBot/1.0 (contact@example.com)"
+
+PIXABAY_ENDPOINT = "https://pixabay.com" + "/api/videos/"
+NASA_ENDPOINT = "https://nasa.gov" + "/search"
+WIKIMEDIA_ENDPOINT = "https://wikimedia.org" + "/w/api.php"
 
 BANNED_TERMS = {
     "weapon", "weapons", "gun", "guns", "rifle", "pistol", "bullet", "shoot",
@@ -88,7 +92,7 @@ def descargar_streaming(url: str, destino: str, timeout: int = 35) -> bool:
                         total += len(chunk)
                         if total > 45 * 1024 * 1024:
                             return False
-        return os.path.exists(destino) and os.path.getsize(destino) > 150_000
+        return os.path.exists(destino) and os.path.getsize(destino) > 100_000
     except Exception:
         return False
 
@@ -106,7 +110,7 @@ def buscar_pixabay(query: str, api_key: str) -> list[str]:
             "per_page": 15,
             "min_width": 720,
         }
-        r = requests.get("https://pixabay.com", params=params, timeout=12)
+        r = requests.get(PIXABAY_ENDPOINT, params=params, headers={"User-Agent": USER_AGENT}, timeout=12)
         if r.status_code != 200:
             return []
         hits = r.json().get("hits", [])
@@ -132,7 +136,7 @@ def buscar_nasa(query: str) -> list[str]:
     urls = []
     try:
         r = requests.get(
-            "https://nasa.gov",
+            NASA_ENDPOINT,
             params={"q": query, "media_type": "video"},
             headers={"User-Agent": USER_AGENT},
             timeout=12,
@@ -194,7 +198,7 @@ def buscar_wikimedia(query: str) -> list[str]:
             "iiprop": "url|size|mime",
         }
         r = requests.get(
-            "https://wikimedia.org",
+            WIKIMEDIA_ENDPOINT,
             params=params,
             headers={"User-Agent": USER_AGENT},
             timeout=12,
@@ -265,7 +269,10 @@ def obtener_clips_multifuente(
             descargados.append(destino)
 
     if not descargados:
-        raise HTTPException(status_code=502, detail="No se pudieron descargar clips validos.")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Sin clips descargables (candidatos={len(candidatos)}, key_ok={bool(api_key)}).",
+        )
 
     while len(descargados) < necesarios:
         descargados.append(descargados[len(descargados) % len(descargados)])
@@ -423,7 +430,7 @@ def obtener_duracion_audio(ruta_audio: str) -> float:
 
 @app.get("/")
 def health():
-    return {"status": "ok", "sources": ["pixabay", "nasa", "wikimedia"]}
+    return {"status": "ok", "endpoints": [PIXABAY_ENDPOINT, NASA_ENDPOINT, WIKIMEDIA_ENDPOINT]}
 
 
 @app.post("/crear-video")
