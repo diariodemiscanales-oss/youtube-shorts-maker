@@ -12,9 +12,9 @@ from pydantic import BaseModel
 
 app = FastAPI()
 
-EXCLUDED_TAGS = {
+BANNED_TAGS = {
     "car", "cars", "rally", "man", "men", "woman", "women",
-    "person", "people", "face", "portrait", "crowd", "human"
+    "person", "people", "face", "portrait", "selfie", "girl", "boy", "crowd", "human"
 }
 
 class VideoRequest(BaseModel):
@@ -41,7 +41,7 @@ def limpiar_archivos(rutas):
 
 @app.get("/")
 def home():
-    return {"status": "Servidor Render listo para Make (512MB Safe)"}
+    return {"status": "Servidor Render listo para Make (512MB Safe v2)"}
 
 @app.post("/crear-video")
 async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
@@ -55,6 +55,10 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
     archivos_temporales = [raw_audio, final_audio, ass_path, list_path, out_path]
 
     try:
+        api_key = req.pixabay_key.strip()
+        if not api_key or len(api_key) < 10:
+            raise RuntimeError(f"pixabay_key inválida o vacía recibida desde Make: '{api_key}'")
+
         # 1. Voz fluida y natural (rate +8%)
         communicate = edge_tts.Communicate(req.texto, req.voz, rate="+8%")
         sentence_chunks = []
@@ -68,7 +72,7 @@ async def crear_video(req: VideoRequest, background_tasks: BackgroundTasks):
                     sentence_chunks.append((start_ms, dur_ms, chunk["text"]))
         gc.collect()
 
-        # 2. Subtítulos ASS sincronizados (bloques de hasta 3 palabras cortados por puntuación)
+        # 2. Subtítulos ASS sincronizados en Montserrat
         has_subs = False
         if sentence_chunks:
             has_subs = True
@@ -109,14 +113,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                         curr += c_dur
         gc.collect()
 
-        # 3. Audio: Voz + acorde ambiental de 3 notas (261Hz, 329Hz, 392Hz) en 1 solo paso sin WAV intermedio
+        # 3. Acorde ambiental de 3 notas + voz
         filtro_audio = (
-            "sine=frequency=261:duration=60[s1];"
-            "sine=frequency=329:duration=60[s2];"
-            "sine=frequency=392:duration=60[s3];"
-            "[s1][s2][s3]amix=inputs=3:duration=first,lowpass=f=900,volume=0.07[bg];"
-            "[0:a]volume=1.15[fg];"
-            "[fg][bg]amix=inputs=2:duration=first[out]"
+            "sine=frequency=261.63:sample_rate=44100:duration=60[s1];"
+            "sine=frequency=329.63:sample_rate=44100:duration=60[s2];"
+            "sine=frequency=392.00:sample_rate=44100:duration=60[s3];"
+            "[s1][s2][s3]amix=inputs=3:duration=first,tremolo=f=1.8:d=0.75,lowpass=f=1100,volume=0.18[m];"
+            "[0:a]volume=1.15[v];"
+            "[v][m]amix=inputs=2:duration=first[out]"
         )
         subprocess.run([
             "ffmpeg", "-y", "-threads", "1",
@@ -129,17 +133,22 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         os.remove(raw_audio)
         gc.collect()
 
-        # 4. Buscar clips en Pixabay filtrando personas, coches y rally
+        # 4. Buscar 6 clips coherentes en Pixabay
         query = req.keywords.strip()
         api_endpoint = "https://pixabay.com"
-        headers = {"User-Agent": "Mozilla/5.0"}
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "application/json, video/mp4, */*",
+            "Referer": "https://pixabay.com"
+        }
         hits = []
         seen_ids = set()
+        debug_info = []
 
         q_list = [query]
         if query and len(query.split()) > 1:
-            q_list.append(query.split()[-1])
             q_list.append(query.split()[0])
+            q_list.append(query.split()[-1])
         q_list.append("nature abstract")
 
         for q_try in q_list:
@@ -147,24 +156,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 break
             r = requests.get(
                 api_endpoint,
-                params={"key": req.pixabay_key.strip(), "q": q_try, "per_page": 12, "safesearch": "true"},
+                params={"key": api_key, "q": q_try, "per_page": 15},
                 headers=headers,
                 timeout=15
             )
+            debug_info.append(f"q='{q_try}'->status:{r.status_code}")
             if r.status_code == 200:
-                for h in r.json().get("hits", []):
-                    if h["id"] in seen_ids:
-                        continue
+                data_json = r.json()
+                raw_hits = data_json.get("hits", [])
+                debug_info.append(f"hits:{len(raw_hits)}")
+                for h in raw_hits:
                     tags_set = {t.strip().lower() for t in h.get("tags", "").split(",")}
-                    if tags_set.intersection(EXCLUDED_TAGS):
-                        continue
-                    seen_ids.add(h["id"])
-                    hits.append(h)
+                    if h["id"] not in seen_ids and not (tags_set & BANNED_TAGS):
+                        seen_ids.add(h["id"])
+                        hits.append(h)
+            else:
+                debug_info.append(f"body:{r.text[:100]}")
 
         for idx, hit in enumerate(hits[:6]):
             videos = hit.get("videos", {})
             v_url = videos.get("tiny", {}).get("url") or videos.get("small", {}).get("url")
             if not v_url:
+                debug_info.append(f"clip{idx}:sin_url")
                 continue
 
             raw_clip = f"/tmp/raw_{uid}_{idx}.mp4"
@@ -172,17 +185,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
             with requests.get(v_url, headers=headers, stream=True, timeout=20) as r_vid:
                 if r_vid.status_code != 200:
+                    debug_info.append(f"dl{idx}:status_{r_vid.status_code}")
                     continue
                 with open(raw_clip, "wb") as f:
                     for chunk in r_vid.iter_content(chunk_size=65536):
                         f.write(chunk)
 
             if not os.path.exists(raw_clip) or os.path.getsize(raw_clip) < 5000:
+                debug_info.append(f"dl{idx}:archivo_pequeno")
                 if os.path.exists(raw_clip):
                     os.remove(raw_clip)
                 continue
 
-            # Normalizar a 540x960, 2.8s por clip, 1 hilo para proteger RAM
             subprocess.run([
                 "ffmpeg", "-y", "-threads", "1", "-t", "2.8", "-i", raw_clip,
                 "-vf", "scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=24,format=yuv420p",
@@ -195,9 +209,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             gc.collect()
 
         if not clip_paths:
-            raise RuntimeError("No se pudieron descargar clips válidos de Pixabay.")
+            raise RuntimeError(f"Sin clips válidos. Debug: {' | '.join(debug_info)}")
 
-        # Armar lista: primera vuelta en orden, vueltas siguientes aleatorias
+        # Mezclar orden en las siguientes vueltas
         with open(list_path, "w", encoding="utf-8") as f:
             for vuelta in range(4):
                 lote = list(clip_paths)
@@ -206,7 +220,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 for cp in lote:
                     f.write(f"file '{cp}'\n")
 
-        # 5. Ensamblar video final con subtítulos y audio mezclado
+        # 5. Ensamblar video final
         try:
             cmd = [
                 "ffmpeg", "-y", "-threads", "1",
@@ -222,7 +236,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             ])
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
-            # Respaldo sin subtítulos si falla el renderizado de fuente
             subprocess.run([
                 "ffmpeg", "-y", "-threads", "1",
                 "-f", "concat", "-safe", "0", "-i", list_path,
