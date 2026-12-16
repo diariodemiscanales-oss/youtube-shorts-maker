@@ -233,7 +233,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         gc.collect()
-        # Programar borrado automático de todos los temporales apenas Make termine de descargar el video
         background_tasks.add_task(limpiar_archivos, archivos_temporales)
 
         return FileResponse(out_path, media_type="video/mp4", filename=f"short_{uid}.mp4")
