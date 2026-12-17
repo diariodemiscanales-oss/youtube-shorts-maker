@@ -1,234 +1,276 @@
 import os
-import re
+import json
 import uuid
+import glob
 import random
 import shutil
-import subprocess
-from typing import List, Optional
+import base64
+import asyncio
 import requests
 import edge_tts
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from typing import List, Optional
+from fastapi import FastAPI, BackgroundTasks, HTTPException
 from pydantic import BaseModel
+from moviepy.editor import (
+    VideoFileClip,
+    AudioFileClip,
+    CompositeAudioClip,
+    concatenate_videoclips,
+)
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
 
 app = FastAPI()
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-BANNED_TERMS = {
-    "weapon", "gun", "blood", "war", "cartoon", "anime",
-    "illustration", "3d render", "cgi", "animation", "drawing",
-    "vector", "kill", "death", "violence", "soldier", "army"
+# Configuración exacta de tus 5 canales y voces
+CANALES_CONFIG = {
+    "historia_misterios": {"voz": "es-ES-AlvaroNeural", "carpeta_musica": "historia_misterios"},
+    "supervivencia_prep": {"voz": "es-MX-JorgeNeural", "carpeta_musica": "supervivencia_prep"},
+    "espacio_astronomia": {"voz": "es-AR-TomasNeural", "carpeta_musica": "espacio_astronomia"},
+    "ciencia_cuerpo_mente": {"voz": "es-MX-DaliaNeural", "carpeta_musica": "ciencia_cuerpo_mente"},
+    "ia_negocios": {"voz": "es-CO-GonzaloNeural", "carpeta_musica": "ia_negocios"},
 }
 
-class CrearVideoRequest(BaseModel):
+TOKEN_URI = base64.b64decode("aHR0cHM6Ly9vYXV0aDIuZ29vZ2xlYXBpcy5jb20vdG9rZW4=").decode()
+YT_SCOPE = base64.b64decode("aHR0cHM6Ly93d3cuZ29vZ2xlYXBpcy5jb20vYXV0aC95b3V0dWJlLnVwbG9hZA==").decode()
+
+
+class Escena(BaseModel):
     texto: str
-    keywords: str
-    pixabay_key: str
-    pexels_key: Optional[str] = None
-    voz: str = "es-ES-AlvaroNeural"
-    musica_file: Optional[str] = None
-    channel_id: str = "historia_misterios"
+    busqueda_video: str
 
-def is_real_and_safe(text: str) -> bool:
-    t = text.lower()
-    return not any(bad in t for bad in BANNED_TERMS)
 
-def clean_html(raw_html: str) -> str:
-    return re.sub(r"<[^>]+>", "", raw_html or "").strip()
+class VideoItem(BaseModel):
+    canal: str
+    titulo: str
+    descripcion: str
+    tags: Optional[List[str]] = []
+    escenas: List[Escena]
 
-def pick_random_music(channel_id: str, fallback_file: Optional[str] = None) -> str:
-    """Elige una pista .mp3 al azar de la carpeta /{channel_id}/ en la raiz del repositorio."""
-    clean_id = channel_id.strip()
-    channel_folder = os.path.join(BASE_DIR, clean_id)
-    if os.path.isdir(channel_folder):
-        tracks = [f for f in os.listdir(channel_folder) if f.lower().endswith(".mp3")]
-        if tracks:
-            return os.path.join(channel_folder, random.choice(tracks))
-    if fallback_file:
-        fb_path = os.path.join(BASE_DIR, fallback_file.strip())
-        if os.path.exists(fb_path):
-            return fb_path
-    return ""
 
-def download_file(url: str, dest_path: str, headers: Optional[dict] = None) -> bool:
-    try:
-        req_headers = headers or {"User-Agent": "YouTubeShortsAutomation/1.0"}
-        with requests.get(url, headers=req_headers, stream=True, timeout=25) as r:
-            r.raise_for_status()
-            with open(dest_path, "wb") as f:
-                shutil.copyfileobj(r.raw, f)
-        return os.path.exists(dest_path) and os.path.getsize(dest_path) > 50000
-    except Exception:
+class LoteRequest(BaseModel):
+    pixabay_api_key: Optional[str] = None
+    videos: List[VideoItem]
+
+
+def obtener_cliente_youtube():
+    client_id = os.environ.get("YT_CLIENT_ID")
+    client_secret = os.environ.get("YT_CLIENT_SECRET")
+    refresh_token = os.environ.get("YT_REFRESH_TOKEN")
+
+    if not all([client_id, client_secret, refresh_token]):
+        raise RuntimeError("Faltan variables de entorno de YouTube en Render.")
+
+    creds = Credentials(
+        token=None,
+        refresh_token=refresh_token,
+        token_uri=TOKEN_URI,
+        client_id=client_id,
+        client_secret=client_secret,
+        scopes=[YT_SCOPE],
+    )
+    creds.refresh(Request())
+    return build("youtube", "v3", credentials=creds)
+
+
+def descargar_clip_pixabay(query: str, api_key: str, destino: str) -> bool:
+    url = "https://pixabay.com"
+    params = {
+        "key": api_key,
+        "q": query,
+        "orientation": "vertical",
+        "per_page": 5,
+    }
+    res = requests.get(url, params=params, timeout=20)
+    if res.status_code != 200:
         return False
 
-def download_clips(query: str, pixabay_key: str, pexels_key: Optional[str], work_dir: str, needed: int = 4) -> List[dict]:
-    """Busca y descarga hasta 4 clips reales distintos desde Pixabay, NASA y Wikimedia Commons."""
-    downloaded = []
-    used_urls = set()
-    clean_query = query.strip()
+    hits = res.json().get("hits", [])
+    if not hits:
+        params.pop("orientation", None)
+        res = requests.get(url, params=params, timeout=20)
+        hits = res.json().get("hits", []) if res.status_code == 200 else []
 
-    # 1. Pixabay Videos API (solo filmaciones reales)
-    if pixabay_key and pixabay_key.strip():
-        try:
-            r = requests.get(
-                "https://pixabay.com",
-                params={
-                    "key": pixabay_key.strip(),
-                    "q": clean_query,
-                    "video_type": "film",
-                    "safesearch": "true",
-                    "per_page": 15
-                },
-                timeout=12
-            )
-            if r.status_code == 200:
-                hits = r.json().get("hits", [])
-                random.shuffle(hits)
-                for hit in hits:
-                    if len(downloaded) >= needed:
-                        break
-                    if not is_real_and_safe(hit.get("tags", "")):
-                        continue
-                    videos = hit.get("videos", {})
-                    chosen = videos.get("medium") or videos.get("small")
-                    if chosen and chosen.get("url") and chosen["url"] not in used_urls:
-                        idx = len(downloaded)
-                        out_path = os.path.join(work_dir, f"raw_{idx}.mp4")
-                        if download_file(chosen["url"], out_path):
-                            used_urls.add(chosen["url"])
-                            downloaded.append({
-                                "path": out_path,
-                                "credit": f"Video por {hit.get('user', 'Autor')} en Pixabay (Licencia Pixabay)"
-                            })
-        except Exception:
-            pass
+    if not hits:
+        return False
 
-    # 2. NASA Image and Video Library API (ideal para espacio_astronomia y ciencia)
-    if len(downloaded) < needed:
-        try:
-            r = requests.get(
-                "https://nasa.gov",
-                params={"q": clean_query, "media_type": "video"},
-                timeout=12
-            )
-            if r.status_code == 200:
-                items = r.json().get("collection", {}).get("items", [])
-                for item in items[:10]:
-                    if len(downloaded) >= needed:
-                        break
-                    data = item.get("data", [{}])[0]
-                    meta_text = f"{data.get('title', '')} {data.get('description', '')}"
-                    if not is_real_and_safe(meta_text):
-                        continue
-                    col_url = item.get("href")
-                    if col_url:
-                        assets = requests.get(col_url, timeout=10).json()
-                        mp4s = [u for u in assets if u.endswith("~small.mp4") or u.endswith("~medium.mp4")]
-                        if mp4s and mp4s[0] not in used_urls:
-                            idx = len(downloaded)
-                            out_path = os.path.join(work_dir, f"raw_{idx}.mp4")
-                            if download_file(mp4s[0], out_path):
-                                used_urls.add(mp4s[0])
-                                nasa_id = data.get("nasa_id", "NASA")
-                                downloaded.append({
-                                    "path": out_path,
-                                    "credit": f"Cortesia de NASA ({nasa_id} - Dominio Publico)"
-                                })
-        except Exception:
-            pass
+    video_elegido = random.choice(hits[:3])
+    videos_dict = video_elegido.get("videos", {})
+    video_url = (
+        videos_dict.get("medium", {}).get("url")
+        or videos_dict.get("small", {}).get("url")
+        or videos_dict.get("tiny", {}).get("url")
+    )
+    if not video_url:
+        return False
 
-    # 3. Wikimedia Commons API (con verificacion de licencia comercial y atribucion)
-    if len(downloaded) < needed:
-        try:
-            r = requests.get(
-                "https://wikimedia.org",
-                headers={"User-Agent": "YouTubeShortsAutomation/1.0"},
-                params={
-                    "action": "query",
-                    "generator": "search",
-                    "gsrsearch": f"filetype:video {clean_query}",
-                    "gsrnamespace": 6,
-                    "gsrlimit": 10,
-                    "prop": "videoinfo",
-                    "viprop": "url|extmetadata",
-                    "format": "json"
-                },
-                timeout=12
-            )
-            if r.status_code == 200:
-                pages = r.json().get("query", {}).get("pages", {}).values()
-                for page in pages:
-                    if len(downloaded) >= needed:
-                        break
-                    vinfo = page.get("videoinfo", [{}])[0]
-                    video_url = vinfo.get("url", "")
-                    if not video_url.lower().endswith((".mp4", ".webm", ".ogv")):
-                        continue
-                    extmeta = vinfo.get("extmetadata", {})
-                    license_name = clean_html(extmeta.get("LicenseShortName", {}).get("value", ""))
-                    # Solo aceptar licencias compatibles con uso comercial
-                    if not any(ok in license_name.upper() for ok in ["CC0", "PUBLIC DOMAIN", "CC BY"]):
-                        continue
-                    if "NC" in license_name.upper():
-                        continue
-                    if not is_real_and_safe(page.get("title", "")):
-                        continue
-                    if video_url not in used_urls:
-                        idx = len(downloaded)
-                        out_path = os.path.join(work_dir, f"raw_{idx}.mp4")
-                        if download_file(video_url, out_path):
-                            used_urls.add(video_url)
-                            artist = clean_html(extmeta.get("Artist", {}).get("value", "Wikimedia Commons"))
-                            downloaded.append({
-                                "path": out_path,
-                                "credit": f"{artist} via Wikimedia Commons ({license_name})"
-                            })
-        except Exception:
-            pass
+    with requests.get(video_url, stream=True, timeout=30) as r:
+        r.raise_for_status()
+        with open(destino, "wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                f.write(chunk)
+    return True
 
-    if not downloaded:
-        raise HTTPException(status_code=404, detail=f"No se encontraron clips reales para: {clean_query}")
 
-    return downloaded
+async def generar_voz(texto: str, voz: str, salida_mp3: str):
+    communicate = edge_tts.Communicate(texto, voz)
+    await communicate.save(salida_mp3)
 
-async def generate_audio_and_subs(text: str, voice: str, audio_path: str, ass_path: str) -> float:
-    """Genera voz con Edge-TTS y subtitulos .ass dinamicos palabra por palabra."""
-    communicate = edge_tts.Communicate(text.strip(), voice.strip())
-    word_events = []
 
-    with open(audio_path, "wb") as audio_file:
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_file.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
-                start_sec = chunk["offset"] / 10_000_000
-                dur_sec = chunk["duration"] / 10_000_000
-                word_events.append((start_sec, start_sec + dur_sec, chunk["text"]))
+def recortar_vertical(clip: VideoFileClip) -> VideoFileClip:
+    w, h = clip.size
+    target_ratio = 9 / 16
+    current_ratio = w / h
 
-    def fmt_time(t: float) -> str:
-        h = int(t // 3600)
-        m = int((t % 3600) // 60)
-        s = t % 60
-        return f"{h}:{m:02d}:{s:05.2f}"
+    if current_ratio > target_ratio:
+        nuevo_w = int(h * target_ratio)
+        x1 = (w - nuevo_w) // 2
+        clip = clip.crop(x1=x1, y1=0, x2=x1 + nuevo_w, y2=h)
+    elif current_ratio < target_ratio:
+        nuevo_h = int(w / target_ratio)
+        y1 = (h - nuevo_h) // 2
+        clip = clip.crop(x1=0, y1=y1, x2=w, y2=y1 + nuevo_h)
 
-    ass_header = """[Script Info]
-ScriptType: v4.00+
-PlayResX: 720
-PlayResY: 1280
+    return clip.resize((720, 1280))
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,DejaVu Sans,54,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,40,40,220,1
 
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    lines = [ass_header]
-    for i in range(0, len(word_events), 3):
-        group = word_events[i:i+3]
-        for idx, (w_start, w_end, _) in enumerate(group):
-            formatted_words = []
-            for j, (_, _, w_text) in enumerate(group):
-                clean_w = w_text.upper()
-                if j == idx:
+def subir_a_youtube(youtube, archivo_mp4: str, video: VideoItem):
+    body = {
+        "snippet": {
+            "title": video.titulo[:100],
+            "description": f"[{video.canal.upper()}]\n\n{video.descripcion}",
+            "tags": video.tags or ["shorts"],
+            "categoryId": "22",
+        },
+        "status": {
+            "privacyStatus": "private",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(archivo_mp4, chunksize=-1, resumable=True, mimetype="video/mp4")
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        _, response = request.next_chunk()
+    return response.get("id")
+
+
+async def procesar_un_video(video: VideoItem, api_key: str, youtube):
+    job_dir = f"/tmp/job_{uuid.uuid4().hex[:8]}"
+    os.makedirs(job_dir, exist_ok=True)
+    clips_abiertos = []
+    audios_abiertos = []
+
+    try:
+        config = CANALES_CONFIG.get(
+            video.canal,
+            {"voz": "es-ES-AlvaroNeural", "carpeta_musica": "historia_misterios"},
+        )
+        voz = config["voz"]
+        clips_escenas = []
+
+        for idx, escena in enumerate(video.escenas):
+            mp3_path = os.path.join(job_dir, f"voz_{idx}.mp3")
+            mp4_path = os.path.join(job_dir, f"clip_{idx}.mp4")
+
+            await generar_voz(escena.texto, voz, mp3_path)
+            audio_clip = AudioFileClip(mp3_path)
+            audios_abiertos.append(audio_clip)
+            duracion = audio_clip.duration + 0.15
+
+            ok = descargar_clip_pixabay(escena.busqueda_video, api_key, mp4_path)
+            if not ok:
+                descargar_clip_pixabay("abstract background dark", api_key, mp4_path)
+
+            vid_clip = VideoFileClip(mp4_path).without_audio()
+            clips_abiertos.append(vid_clip)
+
+            if vid_clip.duration < duracion:
+                vid_clip = vid_clip.loop(duration=duracion)
+            else:
+                vid_clip = vid_clip.subclip(0, duracion)
+
+            vid_clip = recortar_vertical(vid_clip).set_audio(audio_clip)
+            clips_escenas.append(vid_clip)
+
+        video_final = concatenate_videoclips(clips_escenas, method="compose")
+        clips_abiertos.append(video_final)
+
+        # Buscar música de fondo en la carpeta correspondiente
+        carpeta_musica = os.path.join("musica", config["carpeta_musica"])
+        pistas = glob.glob(os.path.join(carpeta_musica, "*.mp3"))
+        if pistas:
+            musica_path = random.choice(pistas)
+            musica_clip = AudioFileClip(musica_path)
+            audios_abiertos.append(musica_clip)
+            if musica_clip.duration < video_final.duration:
+                musica_clip = musica_clip.loop(duration=video_final.duration)
+            else:
+                musica_clip = musica_clip.subclip(0, video_final.duration)
+            musica_clip = musica_clip.volumex(0.12)
+            audio_mezclado = CompositeAudioClip([video_final.audio, musica_clip])
+            video_final = video_final.set_audio(audio_mezclado)
+
+        salida_final = os.path.join(job_dir, "short_final.mp4")
+        video_final.write_videofile(
+            salida_final,
+            fps=24,
+            codec="libx264",
+            audio_codec="aac",
+            preset="ultrafast",
+            threads=1,
+            logger=None,
+        )
+
+        video_id = subir_a_youtube(youtube, salida_final, video)
+        print(f"[OK] Subido {video.canal} -> https://youtu.be{video_id}")
+
+    except Exception as e:
+        print(f"[ERROR] Fallo procesando {video.canal}: {e}")
+
+    finally:
+        for c in clips_abiertos:
+            try:
+                c.close()
+            except Exception:
+                pass
+        for a in audios_abiertos:
+            try:
+                a.close()
+            except Exception:
+                pass
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+
+async def procesar_lote_en_segundo_plano(lote: LoteRequest):
+    api_key = lote.pixabay_api_key or os.environ.get("PIXABAY_API_KEY")
+    if not api_key:
+        print("[ERROR] No se proporcionó PIXABAY_API_KEY.")
+        return
+
+    try:
+        youtube = obtener_cliente_youtube()
+    except Exception as e:
+        print(f"[ERROR] No se pudo autenticar con YouTube: {e}")
+        return
+
+    for video in lote.videos:
+        await procesar_un_video(video, api_key, youtube)
+
+
+@app.get("/")
+def health_check():
+    return {"status": "ok", "servicio": "youtube-shorts-maker"}
+
+
+@app.post("/crear-lote", status_code=202)
+async def crear_lote(lote: LoteRequest, background_tasks: BackgroundTasks):
+    if not lote.videos:
+        raise HTTPException(status_code=400, detail="La lista de videos está vacía.")
+    background_tasks.add_task(procesar_lote_en_segundo_plano, lote)
+    return {
+        "status": "accepted",
+        "mensaje": f"Procesando {len(lote.videos)} videos secuencialmente en segundo plano.",
+    }
