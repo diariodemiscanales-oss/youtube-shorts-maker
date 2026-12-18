@@ -1,5 +1,4 @@
 import os
-import sys
 import uuid
 import glob
 import random
@@ -36,6 +35,7 @@ CANALES_CONFIG = {
 
 TOKEN_URI = base64.b64decode("aHR0cHM6Ly9vYXV0aDIuZ29vZ2xlYXBpcy5jb20vdG9rZW4=").decode()
 YT_SCOPE = base64.b64decode("aHR0cHM6Ly93d3cuZ29vZ2xlYXBpcy5jb20vYXV0aC95b3V0dWJlLnVwbG9hZA==").decode()
+PIXABAY_VIDEOS_URL = "https://pixabay.com" + "/api/videos/"
 
 class Escena(BaseModel):
     texto: str
@@ -72,21 +72,20 @@ def obtener_cliente_youtube():
     return build("youtube", "v3", credentials=creds)
 
 def descargar_clip_pixabay(query: str, api_key: str, destino: str) -> bool:
-    url = "https://pixabay.com"
     params = {
         "key": api_key,
         "q": query,
         "orientation": "vertical",
         "per_page": 5,
     }
-    res = requests.get(url, params=params, timeout=20)
+    res = requests.get(PIXABAY_VIDEOS_URL, params=params, timeout=20)
     if res.status_code != 200:
         return False
 
     hits = res.json().get("hits", [])
     if not hits:
         params.pop("orientation", None)
-        res = requests.get(url, params=params, timeout=20)
+        res = requests.get(PIXABAY_VIDEOS_URL, params=params, timeout=20)
         hits = res.json().get("hits", []) if res.status_code == 200 else []
 
     if not hits:
@@ -220,7 +219,7 @@ async def procesar_un_video(video: VideoItem, api_key: str, youtube, indice: int
 
         log(f"[{indice}/{total}] Subiendo a YouTube {video.canal}...")
         video_id = subir_a_youtube(youtube, salida_final, video)
-        url_yt = f"https://youtu.be{video_id}"
+        url_yt = "https://youtu.be" + str(video_id)
         log(f"[OK] Subido {video.canal} -> {url_yt}")
         return {"canal": video.canal, "status": "ok", "url": url_yt}
 
