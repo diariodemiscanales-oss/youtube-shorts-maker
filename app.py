@@ -15,7 +15,7 @@ from fastapi import BackgroundTasks, FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="YouTube Shorts Maker v3", version="3.0.0")
+app = FastAPI(title="YouTube Shorts Maker v3.1", version="3.1.0")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -71,36 +71,52 @@ class LoteRequest(BaseModel):
     youtube_refresh_token: Optional[str] = None
 
 
-def listar_mp3_raiz() -> List[str]:
+def listar_mp3_disponibles() -> List[str]:
     archivos: List[str] = []
     try:
-        for f in sorted(os.listdir(BASE_DIR)):
-            if f.lower().endswith(".mp3") and os.path.isfile(os.path.join(BASE_DIR, f)):
-                archivos.append(f)
+        for root, dirs, files in os.walk(BASE_DIR):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+            for f in sorted(files):
+                if f.lower().endswith(".mp3"):
+                    ruta_completa = os.path.join(root, f)
+                    ruta_relativa = os.path.relpath(ruta_completa, BASE_DIR).replace("\\", "/")
+                    archivos.append(ruta_relativa)
     except Exception as e:
         print(f"[AUDIO] Error listando MP3 en {BASE_DIR}: {e}")
-    return archivos
+    return sorted(archivos)
 
 
-def seleccionar_musica(nombre_solicitado: Optional[str]) -> Optional[str]:
-    disponibles = listar_mp3_raiz()
+def seleccionar_musica(nombre_solicitado: Optional[str], canal: Optional[str] = None) -> Optional[str]:
+    disponibles = listar_mp3_disponibles()
     if not disponibles:
-        print("[AUDIO] No se encontraron archivos .mp3 en la carpeta raíz.")
+        print("[AUDIO] No se encontraron archivos .mp3 en el repositorio.")
         return None
 
+    # 1. Si el payload pide una canción o carpeta específica en 'musica'
     if nombre_solicitado:
-        limpio = os.path.basename(nombre_solicitado.strip())
-        if not limpio.lower().endswith(".mp3"):
-            limpio += ".mp3"
-        ruta_exacta = os.path.join(BASE_DIR, limpio)
-        if os.path.isfile(ruta_exacta):
-            print(f"[AUDIO] Música seleccionada por payload: {limpio}")
-            return ruta_exacta
-        for d in disponibles:
-            if d.lower() == limpio.lower():
-                print(f"[AUDIO] Música coincidente: {d}")
-                return os.path.join(BASE_DIR, d)
+        limpio = nombre_solicitado.strip().replace("\\", "/")
+        # Coincidencia exacta por ruta relativa o nombre de archivo
+        for rel in disponibles:
+            if rel.lower() == limpio.lower() or os.path.basename(rel).lower() == limpio.lower() or os.path.basename(rel).lower() == f"{limpio.lower()}.mp3":
+                print(f"[AUDIO] Música seleccionada por payload: {rel}")
+                return os.path.join(BASE_DIR, rel)
+        # Coincidencia por subcarpeta/nicho indicada en 'musica'
+        en_carpeta = [rel for rel in disponibles if limpio.lower() in rel.lower()]
+        if en_carpeta:
+            elegida = random.choice(en_carpeta)
+            print(f"[AUDIO] Música seleccionada por coincidencia '{limpio}': {elegida}")
+            return os.path.join(BASE_DIR, elegida)
 
+    # 2. Si el payload indica 'canal' (ej. 'supervivencia_prep', 'historia_misterios', etc.)
+    if canal:
+        canal_limpio = canal.strip().lower()
+        en_canal = [rel for rel in disponibles if canal_limpio in rel.lower()]
+        if en_canal:
+            elegida = random.choice(en_canal)
+            print(f"[AUDIO] Música seleccionada para canal '{canal}': {elegida}")
+            return os.path.join(BASE_DIR, elegida)
+
+    # 3. Selección aleatoria global entre todos los MP3 disponibles
     elegida = random.choice(disponibles)
     print(f"[AUDIO] Música aleatoria seleccionada: {elegida}")
     return os.path.join(BASE_DIR, elegida)
@@ -478,6 +494,7 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
         voz = item.voz or defaults.voz or "es-MX-JorgeNeural"
         pixabay_key = item.pixabay_key or defaults.pixabay_key
         musica_req = item.musica or defaults.musica
+        canal_req = item.canal or defaults.canal
 
         keywords: List[str] = item.keywords or defaults.keywords or []
         if not keywords and (item.query or defaults.query):
@@ -543,7 +560,7 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
         ]
         subprocess.run(cmd_concat, capture_output=True, text=True, check=True)
 
-        ruta_musica = seleccionar_musica(musica_req)
+        ruta_musica = seleccionar_musica(musica_req, canal_req)
         video_final_path = os.path.join(work_dir, "short_final.mp4")
         ass_escapado = escapar_ruta_ffmpeg_subtitulos(ruta_ass)
         filtro_video = f"subtitles='{ass_escapado}':fontsdir=/usr/share/fonts/truetype/dejavu"
@@ -659,10 +676,10 @@ async def procesar_lote_en_segundo_plano(payload: LoteRequest) -> None:
 
 @app.get("/")
 def health_check() -> Dict[str, Any]:
-    mp3s = listar_mp3_raiz()
+    mp3s = listar_mp3_disponibles()
     return {
         "status": "online",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "base_dir": BASE_DIR,
         "mp3_detectados": mp3s,
         "total_mp3": len(mp3s)
@@ -684,6 +701,6 @@ async def crear_lote(payload: LoteRequest, background_tasks: BackgroundTasks) ->
         content={
             "status": "accepted",
             "mensaje": f"Lote recibido ({total} video(s)). Procesando secuencialmente en segundo plano.",
-            "mp3_disponibles": listar_mp3_raiz()
+            "mp3_disponibles": listar_mp3_disponibles()
         }
     )
