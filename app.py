@@ -4,22 +4,12 @@ import glob
 import random
 import shutil
 import base64
+import subprocess
 import requests
 import edge_tts
-import PIL.Image
-
-if not hasattr(PIL.Image, "ANTIALIAS"):
-    PIL.Image.ANTIALIAS = PIL.Image.Resampling.LANCZOS
-
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from moviepy.editor import (
-    VideoFileClip,
-    AudioFileClip,
-    CompositeAudioClip,
-    concatenate_videoclips,
-)
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
@@ -117,21 +107,33 @@ async def generar_voz(texto: str, voz: str, salida_mp3: str):
     communicate = edge_tts.Communicate(texto, voz)
     await communicate.save(salida_mp3)
 
-def recortar_vertical(clip: VideoFileClip) -> VideoFileClip:
-    w, h = clip.size
-    target_ratio = 9 / 16
-    current_ratio = w / h
+def obtener_duracion_audio(archivo_mp3: str) -> float:
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries",
+        "format=duration", "-of", "default=noprint_wrappers=1:nokey=1",
+        archivo_mp3
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return float(res.stdout.strip())
 
-    if current_ratio > target_ratio:
-        nuevo_w = int(h * target_ratio)
-        x1 = (w - nuevo_w) // 2
-        clip = clip.crop(x1=x1, y1=0, x2=x1 + nuevo_w, y2=h)
-    elif current_ratio < target_ratio:
-        nuevo_h = int(w / target_ratio)
-        y1 = (h - nuevo_h) // 2
-        clip = clip.crop(x1=0, y1=y1, x2=w, y2=y1 + nuevo_h)
-
-    return clip.resize((540, 960))
+def renderizar_escena_ffmpeg(clip_in: str, audio_in: str, duracion: float, salida_mp4: str):
+    filtro_video = (
+        "scale=540:960:force_original_aspect_ratio=increase,"
+        "crop=540:960,setsar=1,fps=24"
+    )
+    cmd = [
+        "ffmpeg", "-y",
+        "-stream_loop", "-1", "-i", clip_in,
+        "-i", audio_in,
+        "-t", f"{duracion:.2f}",
+        "-vf", filtro_video,
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+        "-threads", "1",
+        salida_mp4
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def subir_a_youtube(youtube, archivo_mp4: str, video: VideoItem):
     body = {
@@ -156,8 +158,6 @@ def subir_a_youtube(youtube, archivo_mp4: str, video: VideoItem):
 async def procesar_un_video(video: VideoItem, api_key: str, youtube, indice: int, total: int):
     job_dir = f"/tmp/job_{uuid.uuid4().hex[:8]}"
     os.makedirs(job_dir, exist_ok=True)
-    clips_abiertos = []
-    audios_abiertos = []
 
     try:
         log(f"[{indice}/{total}] Iniciando {video.canal}: {video.titulo}")
@@ -166,61 +166,55 @@ async def procesar_un_video(video: VideoItem, api_key: str, youtube, indice: int
             {"voz": "es-ES-AlvaroNeural", "carpeta_musica": "historia_misterios"},
         )
         voz = config["voz"]
-        clips_escenas = []
+        lista_concat = os.path.join(job_dir, "concat.txt")
+        segmentos = []
 
         for idx, escena in enumerate(video.escenas):
             mp3_path = os.path.join(job_dir, f"voz_{idx}.mp3")
-            mp4_path = os.path.join(job_dir, f"clip_{idx}.mp4")
+            raw_mp4 = os.path.join(job_dir, f"raw_{idx}.mp4")
+            seg_mp4 = os.path.join(job_dir, f"seg_{idx}.mp4")
 
             await generar_voz(escena.texto, voz, mp3_path)
-            audio_clip = AudioFileClip(mp3_path)
-            audios_abiertos.append(audio_clip)
-            duracion = audio_clip.duration + 0.15
+            duracion = obtener_duracion_audio(mp3_path) + 0.15
 
-            ok = descargar_clip_pixabay(escena.busqueda_video, api_key, mp4_path)
+            ok = descargar_clip_pixabay(escena.busqueda_video, api_key, raw_mp4)
             if not ok:
-                descargar_clip_pixabay("abstract background dark", api_key, mp4_path)
+                descargar_clip_pixabay("abstract background dark", api_key, raw_mp4)
 
-            vid_clip = VideoFileClip(mp4_path).without_audio()
-            clips_abiertos.append(vid_clip)
+            renderizar_escena_ffmpeg(raw_mp4, mp3_path, duracion, seg_mp4)
+            segmentos.append(seg_mp4)
 
-            if vid_clip.duration < duracion:
-                vid_clip = vid_clip.loop(duration=duracion)
-            else:
-                vid_clip = vid_clip.subclip(0, duracion)
+            if os.path.exists(raw_mp4):
+                os.remove(raw_mp4)
 
-            vid_clip = recortar_vertical(vid_clip).set_audio(audio_clip)
-            clips_escenas.append(vid_clip)
+        with open(lista_concat, "w") as f:
+            for seg in segmentos:
+                f.write(f"file '{seg}'\n")
 
-        log(f"[{indice}/{total}] Concatenando escenas para {video.canal}...")
-        video_final = concatenate_videoclips(clips_escenas, method="compose")
-        clips_abiertos.append(video_final)
-
-        carpeta_musica = os.path.join("musica", config["carpeta_musica"])
-        pistas = glob.glob(os.path.join(carpeta_musica, "*.mp3"))
-        if pistas:
-            musica_path = random.choice(pistas)
-            musica_clip = AudioFileClip(musica_path)
-            audios_abiertos.append(musica_clip)
-            if musica_clip.duration < video_final.duration:
-                musica_clip = musica_clip.loop(duration=video_final.duration)
-            else:
-                musica_clip = musica_clip.subclip(0, video_final.duration)
-            musica_clip = musica_clip.volumex(0.12)
-            audio_mezclado = CompositeAudioClip([video_final.audio, musica_clip])
-            video_final = video_final.set_audio(audio_mezclado)
+        unido_mp4 = os.path.join(job_dir, "unido.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lista_concat, "-c", "copy", unido_mp4],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
 
         salida_final = os.path.join(job_dir, "short_final.mp4")
-        log(f"[{indice}/{total}] Renderizando MP4 para {video.canal}...")
-        video_final.write_videofile(
-            salida_final,
-            fps=24,
-            codec="libx264",
-            audio_codec="aac",
-            preset="ultrafast",
-            threads=1,
-            logger=None,
-        )
+        carpeta_musica = os.path.join("musica", config["carpeta_musica"])
+        pistas = glob.glob(os.path.join(carpeta_musica, "*.mp3"))
+
+        if pistas:
+            musica_path = random.choice(pistas)
+            cmd_mix = [
+                "ffmpeg", "-y",
+                "-i", unido_mp4,
+                "-stream_loop", "-1", "-i", musica_path,
+                "-filter_complex", "[1:a]volume=0.12[bg];[0:a][bg]amix=inputs=2:duration=first[aout]",
+                "-map", "0:v:0", "-map", "[aout]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                salida_final
+            ]
+            subprocess.run(cmd_mix, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            salida_final = unido_mp4
 
         log(f"[{indice}/{total}] Subiendo a YouTube {video.canal}...")
         video_id = subir_a_youtube(youtube, salida_final, video)
@@ -233,16 +227,6 @@ async def procesar_un_video(video: VideoItem, api_key: str, youtube, indice: int
         return {"canal": video.canal, "status": "error", "detalle": str(e)}
 
     finally:
-        for c in clips_abiertos:
-            try:
-                c.close()
-            except Exception:
-                pass
-        for a in audios_abiertos:
-            try:
-                a.close()
-            except Exception:
-                pass
         shutil.rmtree(job_dir, ignore_errors=True)
 
 @app.get("/")
