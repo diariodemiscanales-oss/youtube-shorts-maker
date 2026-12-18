@@ -1,15 +1,14 @@
 import os
-import json
+import sys
 import uuid
 import glob
 import random
 import shutil
 import base64
-import asyncio
 import requests
 import edge_tts
 from typing import List, Optional
-from fastapi import FastAPI, BackgroundTasks, HTTPException
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from moviepy.editor import (
     VideoFileClip,
@@ -24,7 +23,9 @@ from googleapiclient.http import MediaFileUpload
 
 app = FastAPI()
 
-# Configuración exacta de tus 5 canales y voces
+def log(msg: str):
+    print(msg, flush=True)
+
 CANALES_CONFIG = {
     "historia_misterios": {"voz": "es-ES-AlvaroNeural", "carpeta_musica": "historia_misterios"},
     "supervivencia_prep": {"voz": "es-MX-JorgeNeural", "carpeta_musica": "supervivencia_prep"},
@@ -36,11 +37,9 @@ CANALES_CONFIG = {
 TOKEN_URI = base64.b64decode("aHR0cHM6Ly9vYXV0aDIuZ29vZ2xlYXBpcy5jb20vdG9rZW4=").decode()
 YT_SCOPE = base64.b64decode("aHR0cHM6Ly93d3cuZ29vZ2xlYXBpcy5jb20vYXV0aC95b3V0dWJlLnVwbG9hZA==").decode()
 
-
 class Escena(BaseModel):
     texto: str
     busqueda_video: str
-
 
 class VideoItem(BaseModel):
     canal: str
@@ -49,11 +48,9 @@ class VideoItem(BaseModel):
     tags: Optional[List[str]] = []
     escenas: List[Escena]
 
-
 class LoteRequest(BaseModel):
     pixabay_api_key: Optional[str] = None
     videos: List[VideoItem]
-
 
 def obtener_cliente_youtube():
     client_id = os.environ.get("YT_CLIENT_ID")
@@ -73,7 +70,6 @@ def obtener_cliente_youtube():
     )
     creds.refresh(Request())
     return build("youtube", "v3", credentials=creds)
-
 
 def descargar_clip_pixabay(query: str, api_key: str, destino: str) -> bool:
     url = "https://pixabay.com"
@@ -99,9 +95,9 @@ def descargar_clip_pixabay(query: str, api_key: str, destino: str) -> bool:
     video_elegido = random.choice(hits[:3])
     videos_dict = video_elegido.get("videos", {})
     video_url = (
-        videos_dict.get("medium", {}).get("url")
-        or videos_dict.get("small", {}).get("url")
+        videos_dict.get("small", {}).get("url")
         or videos_dict.get("tiny", {}).get("url")
+        or videos_dict.get("medium", {}).get("url")
     )
     if not video_url:
         return False
@@ -113,11 +109,9 @@ def descargar_clip_pixabay(query: str, api_key: str, destino: str) -> bool:
                 f.write(chunk)
     return True
 
-
 async def generar_voz(texto: str, voz: str, salida_mp3: str):
     communicate = edge_tts.Communicate(texto, voz)
     await communicate.save(salida_mp3)
-
 
 def recortar_vertical(clip: VideoFileClip) -> VideoFileClip:
     w, h = clip.size
@@ -133,8 +127,7 @@ def recortar_vertical(clip: VideoFileClip) -> VideoFileClip:
         y1 = (h - nuevo_h) // 2
         clip = clip.crop(x1=0, y1=y1, x2=w, y2=y1 + nuevo_h)
 
-    return clip.resize((720, 1280))
-
+    return clip.resize((540, 960))
 
 def subir_a_youtube(youtube, archivo_mp4: str, video: VideoItem):
     body = {
@@ -156,14 +149,14 @@ def subir_a_youtube(youtube, archivo_mp4: str, video: VideoItem):
         _, response = request.next_chunk()
     return response.get("id")
 
-
-async def procesar_un_video(video: VideoItem, api_key: str, youtube):
+async def procesar_un_video(video: VideoItem, api_key: str, youtube, indice: int, total: int):
     job_dir = f"/tmp/job_{uuid.uuid4().hex[:8]}"
     os.makedirs(job_dir, exist_ok=True)
     clips_abiertos = []
     audios_abiertos = []
 
     try:
+        log(f"[{indice}/{total}] Iniciando {video.canal}: {video.titulo}")
         config = CANALES_CONFIG.get(
             video.canal,
             {"voz": "es-ES-AlvaroNeural", "carpeta_musica": "historia_misterios"},
@@ -195,10 +188,10 @@ async def procesar_un_video(video: VideoItem, api_key: str, youtube):
             vid_clip = recortar_vertical(vid_clip).set_audio(audio_clip)
             clips_escenas.append(vid_clip)
 
+        log(f"[{indice}/{total}] Concatenando escenas para {video.canal}...")
         video_final = concatenate_videoclips(clips_escenas, method="compose")
         clips_abiertos.append(video_final)
 
-        # Buscar música de fondo en la carpeta correspondiente
         carpeta_musica = os.path.join("musica", config["carpeta_musica"])
         pistas = glob.glob(os.path.join(carpeta_musica, "*.mp3"))
         if pistas:
@@ -214,6 +207,7 @@ async def procesar_un_video(video: VideoItem, api_key: str, youtube):
             video_final = video_final.set_audio(audio_mezclado)
 
         salida_final = os.path.join(job_dir, "short_final.mp4")
+        log(f"[{indice}/{total}] Renderizando MP4 para {video.canal}...")
         video_final.write_videofile(
             salida_final,
             fps=24,
@@ -224,11 +218,15 @@ async def procesar_un_video(video: VideoItem, api_key: str, youtube):
             logger=None,
         )
 
+        log(f"[{indice}/{total}] Subiendo a YouTube {video.canal}...")
         video_id = subir_a_youtube(youtube, salida_final, video)
-        print(f"[OK] Subido {video.canal} -> https://youtu.be{video_id}")
+        url_yt = f"https://youtu.be{video_id}"
+        log(f"[OK] Subido {video.canal} -> {url_yt}")
+        return {"canal": video.canal, "status": "ok", "url": url_yt}
 
     except Exception as e:
-        print(f"[ERROR] Fallo procesando {video.canal}: {e}")
+        log(f"[ERROR] Fallo procesando {video.canal}: {e}")
+        return {"canal": video.canal, "status": "error", "detalle": str(e)}
 
     finally:
         for c in clips_abiertos:
@@ -243,34 +241,30 @@ async def procesar_un_video(video: VideoItem, api_key: str, youtube):
                 pass
         shutil.rmtree(job_dir, ignore_errors=True)
 
-
-async def procesar_lote_en_segundo_plano(lote: LoteRequest):
-    api_key = lote.pixabay_api_key or os.environ.get("PIXABAY_API_KEY")
-    if not api_key:
-        print("[ERROR] No se proporcionó PIXABAY_API_KEY.")
-        return
-
-    try:
-        youtube = obtener_cliente_youtube()
-    except Exception as e:
-        print(f"[ERROR] No se pudo autenticar con YouTube: {e}")
-        return
-
-    for video in lote.videos:
-        await procesar_un_video(video, api_key, youtube)
-
-
 @app.get("/")
 def health_check():
     return {"status": "ok", "servicio": "youtube-shorts-maker"}
 
-
-@app.post("/crear-lote", status_code=202)
-async def crear_lote(lote: LoteRequest, background_tasks: BackgroundTasks):
+@app.post("/crear-lote")
+async def crear_lote(lote: LoteRequest):
     if not lote.videos:
         raise HTTPException(status_code=400, detail="La lista de videos está vacía.")
-    background_tasks.add_task(procesar_lote_en_segundo_plano, lote)
-    return {
-        "status": "accepted",
-        "mensaje": f"Procesando {len(lote.videos)} videos secuencialmente en segundo plano.",
-    }
+
+    api_key = lote.pixabay_api_key or os.environ.get("PIXABAY_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="Falta PIXABAY_API_KEY en Render.")
+
+    try:
+        log("Autenticando con YouTube API...")
+        youtube = obtener_cliente_youtube()
+    except Exception as e:
+        log(f"[ERROR] Fallo OAuth YouTube: {e}")
+        raise HTTPException(status_code=500, detail=f"Error OAuth YouTube: {e}")
+
+    resultados = []
+    total = len(lote.videos)
+    for i, video in enumerate(lote.videos, start=1):
+        res = await procesar_un_video(video, api_key, youtube, i, total)
+        resultados.append(res)
+
+    return {"status": "completed", "resultados": resultados}
