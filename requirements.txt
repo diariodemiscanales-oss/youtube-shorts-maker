@@ -1,9 +1,6 @@
 fastapi
 uvicorn
 pydantic
-requests
+httpx
 edge-tts
-moviepy==1.0.3
-google-api-python-client
-google-auth
-google-auth-oauthlib
+
