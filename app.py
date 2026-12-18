@@ -15,7 +15,7 @@ from fastapi import BackgroundTasks, FastAPI
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="YouTube Shorts Maker v3.2", version="3.2.0")
+app = FastAPI(title="YouTube Shorts Maker v3.5", version="3.5.0")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -37,13 +37,35 @@ PALABRAS_BLOQUEADAS = {
     "crowd", "selfie", "model", "couple", "family", "child", "baby"
 }
 
+# Lista blanca estricta de voces neuronales expresivas (bloquea voces metálicas/robóticas)
+VOCES_NATURALES_PERMITIDAS = {
+    "es-MX-JorgeNeural",
+    "es-MX-DaliaNeural",
+    "es-ES-AlvaroNeural",
+    "es-ES-ElviraNeural",
+    "es-AR-TomasNeural",
+    "es-AR-ElenaNeural"
+}
+
 VOCES_POR_CANAL = {
     "historia_misterios": "es-MX-JorgeNeural",
     "supervivencia_prep": "es-ES-AlvaroNeural",
     "espacio_astronomia": "es-AR-TomasNeural",
     "ciencia_cuerpo_mente": "es-MX-DaliaNeural",
-    "ia_negocios": "es-CO-GonzaloNeural"
+    "ia_negocios": "es-MX-JorgeNeural"
 }
+
+
+def validar_voz_natural(voz_solicitada: Optional[str], canal: Optional[str] = None) -> str:
+    default_canal = VOCES_POR_CANAL.get((canal or "").strip().lower(), "es-MX-JorgeNeural")
+    if not voz_solicitada:
+        return default_canal
+    limpia = voz_solicitada.strip()
+    for permitida in VOCES_NATURALES_PERMITIDAS:
+        if permitida.lower() == limpia.lower():
+            return permitida
+    print(f"[VOZ] Voz '{limpia}' bloqueada por ser poco natural. Usando '{default_canal}'.")
+    return default_canal
 
 
 class EscenaItem(BaseModel):
@@ -159,23 +181,108 @@ def resolver_credenciales_youtube(
 
 
 def preparar_texto_entonacion(texto: str) -> str:
-    t = re.sub(r"\s+", " ", texto).strip()
-    t = re.sub(r"(?<!\.\.\.)\s*¿", " ... ¿", t)
-    t = re.sub(r"\?\s*(?!\.\.\.)", "? ... ", t)
-    t = re.sub(r"\.\s+([A-ZÁÉÍÓÚÑ¿])", r". ... \1", t)
+    t = re.sub(r"\.{2,}", ".", texto)
+    t = re.sub(r"\s+", " ", t).strip()
+    partes = t.split("?")
+    if len(partes) > 1:
+        reconstruidas = []
+        for frag in partes[:-1]:
+            frag_limpio = frag.strip()
+            if "¿" not in frag_limpio:
+                ultimo_punto = frag_limpio.rfind(".")
+                if ultimo_punto != -1:
+                    antes = frag_limpio[:ultimo_punto + 1].strip()
+                    pregunta = frag_limpio[ultimo_punto + 1:].strip()
+                    if pregunta:
+                        pregunta = pregunta[0].lower() + pregunta[1:]
+                    frag_limpio = f"{antes} ¿{pregunta}"
+                else:
+                    if frag_limpio:
+                        frag_limpio = frag_limpio[0].lower() + frag_limpio[1:]
+                    frag_limpio = f"¿{frag_limpio}"
+            reconstruidas.append(frag_limpio + "?")
+        if partes[-1].strip():
+            reconstruidas.append(partes[-1].strip())
+        t = " ".join(reconstruidas)
+
     t = re.sub(r"\s+", " ", t).strip()
     return t
 
 
-async def generar_voz_edge(texto: str, voz: str, salida_mp3: str) -> None:
+def dividir_narracion_y_pregunta(texto_prosodia: str) -> tuple[str, str]:
+    match = re.search(r"(¿[^?]+\?)\s*$", texto_prosodia)
+    if match:
+        pregunta = match.group(1).strip()
+        cuerpo = texto_prosodia[:match.start()].strip()
+        return cuerpo, pregunta
+    return texto_prosodia, ""
+
+
+async def generar_voz_edge(texto: str, voz: str, salida_mp3: str, work_dir: str) -> None:
+    voz_final = validar_voz_natural(voz)
     texto_prosodia = preparar_texto_entonacion(texto)
-    comunicador = edge_tts.Communicate(
-        text=texto_prosodia,
-        voice=voz or "es-MX-JorgeNeural",
-        rate="+8%",
-        pitch="+2Hz"
-    )
-    await comunicador.save(salida_mp3)
+    cuerpo, pregunta = dividir_narracion_y_pregunta(texto_prosodia)
+
+    if cuerpo and pregunta:
+        parte1_mp3 = os.path.join(work_dir, "voz_parte1.mp3")
+        parte2_mp3 = os.path.join(work_dir, "voz_parte2.mp3")
+        silencio_mp3 = os.path.join(work_dir, "pausa.mp3")
+
+        comm1 = edge_tts.Communicate(
+            text=cuerpo,
+            voice=voz_final,
+            rate="+11%",
+            pitch="+0Hz"
+        )
+        await comm1.save(parte1_mp3)
+
+        comm2 = edge_tts.Communicate(
+            text=pregunta,
+            voice=voz_final,
+            rate="+3%",
+            pitch="+4Hz"
+        )
+        await comm2.save(parte2_mp3)
+
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-f", "lavfi",
+                "-i", "anullsrc=r=24000:cl=mono",
+                "-t", "0.28",
+                "-c:a", "libmp3lame",
+                "-b:a", "64k",
+                silencio_mp3
+            ],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-i", parte1_mp3,
+                "-i", silencio_mp3,
+                "-i", parte2_mp3,
+                "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[aout]",
+                "-map", "[aout]",
+                "-c:a", "libmp3lame",
+                "-b:a", "128k",
+                salida_mp3
+            ],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+    else:
+        comunicador = edge_tts.Communicate(
+            text=texto_prosodia,
+            voice=voz_final,
+            rate="+10%",
+            pitch="+1Hz"
+        )
+        await comunicador.save(salida_mp3)
 
 
 def obtener_duracion_media(ruta_archivo: str) -> float:
@@ -288,7 +395,7 @@ async def buscar_urls_clips(
     client: httpx.AsyncClient,
     keywords: List[str],
     pixabay_key: Optional[str],
-    cantidad_objetivo: int = 8
+    cantidad_objetivo: int = 12
 ) -> List[str]:
     urls_encontradas: List[str] = []
     terminos_unicos: List[str] = []
@@ -301,7 +408,7 @@ async def buscar_urls_clips(
         terminos_unicos = ["nature landscape", "universe space", "ocean waves", "earth aerial"]
 
     key_final = (pixabay_key or os.getenv("PIXABAY_API_KEY") or "").strip()
-    por_termino = max(2, (cantidad_objetivo + len(terminos_unicos) - 1) // len(terminos_unicos))
+    por_termino = max(3, (cantidad_objetivo + len(terminos_unicos) - 1) // len(terminos_unicos))
 
     if key_final:
         for termino in terminos_unicos:
@@ -310,7 +417,7 @@ async def buscar_urls_clips(
             q_encoded = urllib.parse.quote_plus(termino)
             url_api = (
                 "https://pixabay.com/api/videos/"
-                f"?key={key_final}&q={q_encoded}&orientation=vertical&safesearch=true&per_page=15"
+                f"?key={key_final}&q={q_encoded}&orientation=vertical&safesearch=true&per_page=20"
             )
             try:
                 resp = await client.get(url_api, timeout=20.0)
@@ -397,13 +504,26 @@ async def descargar_archivo(client: httpx.AsyncClient, url: str, destino: str) -
         return False
 
 
-def normalizar_y_recortar_clip(entrada: str, salida: str, duracion_clip: float) -> bool:
+def normalizar_y_recortar_clip(entrada: str, salida: str, duracion_clip: float, indice_clip: int) -> bool:
+    dur_orig = 0.0
+    try:
+        dur_orig = obtener_duracion_media(entrada)
+    except Exception:
+        dur_orig = 0.0
+
+    inicio_ss = 0.0
+    if dur_orig > (duracion_clip + 2.5):
+        max_offset = max(0.5, dur_orig - duracion_clip - 0.5)
+        inicio_ss = min(max_offset, 1.0 + (indice_clip % 3) * 0.8)
+
     vf = (
-        "scale=1080:1920:force_original_aspect_ratio=increase,"
+        "setpts=0.87*PTS,"
+        "scale=1166:2074:force_original_aspect_ratio=increase,"
         "crop=1080:1920,fps=30,setsar=1,format=yuv420p"
     )
     cmd = [
         "ffmpeg", "-y",
+        "-ss", f"{inicio_ss:.2f}",
         "-i", entrada,
         "-t", f"{duracion_clip:.3f}",
         "-vf", vf,
@@ -532,7 +652,6 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
     print(f"\n[JOB {job_id}] Iniciando procesamiento secuencial...")
 
     try:
-        # Extraer texto y keywords tanto de formato plano ("texto") como de formato escenas ("escenas")
         partes_texto: List[str] = []
         keywords_escenas: List[str] = []
 
@@ -551,8 +670,7 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
             print(f"[JOB {job_id}] Texto vacío, omitiendo.")
             return
 
-        voz_default_canal = VOCES_POR_CANAL.get(canal_req.lower(), "es-MX-JorgeNeural")
-        voz = item.voz or defaults.voz or voz_default_canal
+        voz = validar_voz_natural(item.voz or defaults.voz, canal_req)
         pixabay_key = item.pixabay_key or defaults.pixabay_key
         musica_req = item.musica or defaults.musica
 
@@ -566,9 +684,9 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
             q_str = item.query or defaults.query or ""
             keywords = [k.strip() for k in q_str.split(",") if k.strip()]
 
-        # 1. Generar voz Edge-TTS con entonación mejorada
+        # 1. Generar voz Edge-TTS con prosodia separada y lista blanca natural
         ruta_voz = os.path.join(work_dir, "voz.mp3")
-        await generar_voz_edge(texto, voz, ruta_voz)
+        await generar_voz_edge(texto, voz, ruta_voz, work_dir)
         duracion_voz = obtener_duracion_media(ruta_voz)
         duracion_total = duracion_voz + 0.35
         print(f"[JOB {job_id}] Voz ({voz}) generada: {duracion_voz:.2f}s (Total: {duracion_total:.2f}s)")
@@ -577,11 +695,10 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
         ruta_ass = os.path.join(work_dir, "subtitulos.ass")
         generar_subtitulos_ass(texto, duracion_voz, ruta_ass)
 
-        # 3. Buscar y descargar hasta 8 clips verticales usando las búsquedas de las 4 escenas
-        num_clips_objetivo = 8
-        duracion_por_clip = max(1.8, min(2.2, duracion_total / num_clips_objetivo))
-        clips_necesarios = max(4, int(duracion_total / duracion_por_clip) + 1)
-        clips_necesarios = min(clips_necesarios, 12)
+        # 3. Cortes ultra-dinámicos cada ~1.55 segundos (12 clips distintos)
+        duracion_objetivo_corte = 1.55
+        clips_necesarios = max(8, int(round(duracion_total / duracion_objetivo_corte)))
+        clips_necesarios = min(clips_necesarios, 16)
         duracion_corte = duracion_total / clips_necesarios
 
         async with httpx.AsyncClient() as client:
@@ -589,7 +706,7 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
                 client=client,
                 keywords=keywords,
                 pixabay_key=pixabay_key,
-                cantidad_objetivo=8
+                cantidad_objetivo=12
             )
             if not urls_clips:
                 print(f"[JOB {job_id}] No se encontraron clips de video. Abortando job.")
@@ -601,7 +718,7 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
                 norm_path = os.path.join(work_dir, f"norm_{idx_u}.mp4")
                 ok_dl = await descargar_archivo(client, url_c, raw_path)
                 if ok_dl:
-                    ok_norm = normalizar_y_recortar_clip(raw_path, norm_path, duracion_corte)
+                    ok_norm = normalizar_y_recortar_clip(raw_path, norm_path, duracion_corte, idx_u)
                     if ok_norm:
                         clips_preparados.append(norm_path)
                 if os.path.exists(raw_path):
@@ -610,6 +727,8 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
         if not clips_preparados:
             print(f"[JOB {job_id}] Ningún clip pudo normalizarse.")
             return
+
+        print(f"[JOB {job_id}] {len(clips_preparados)} clips listos a {duracion_corte:.2f}s por corte.")
 
         # 4. Concatenar clips
         lista_concat_path = os.path.join(work_dir, "concat.txt")
@@ -629,17 +748,17 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
         ]
         subprocess.run(cmd_concat, capture_output=True, text=True, check=True)
 
-        # 5. Renderizado final con subtítulos .ass + música por canal
+        # 5. Renderizado final en UN SOLO -filter_complex (Subtítulos .ass + Voz + Música audible a 0.26)
         ruta_musica = seleccionar_musica(musica_req, canal_req)
         video_final_path = os.path.join(work_dir, "short_final.mp4")
         ass_escapado = escapar_ruta_ffmpeg_subtitulos(ruta_ass)
-        filtro_video = f"subtitles='{ass_escapado}':fontsdir=/usr/share/fonts/truetype/dejavu"
 
         if ruta_musica and os.path.isfile(ruta_musica):
-            filtro_audio = (
-                "[1:a]aresample=44100,volume=1.0[voz];"
-                "[2:a]aresample=44100,volume=0.14[mus];"
-                "[voz][mus]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+            filter_complex = (
+                f"[0:v]subtitles='{ass_escapado}':fontsdir=/usr/share/fonts/truetype/dejavu[vout];"
+                "[1:a]aresample=44100,volume=1.15[voz];"
+                "[2:a]aresample=44100,volume=0.26[mus];"
+                "[voz][mus]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
             )
             cmd_final = [
                 "ffmpeg", "-y",
@@ -647,9 +766,8 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
                 "-i", ruta_voz,
                 "-stream_loop", "-1",
                 "-i", ruta_musica,
-                "-vf", filtro_video,
-                "-filter_complex", filtro_audio,
-                "-map", "0:v:0",
+                "-filter_complex", filter_complex,
+                "-map", "[vout]",
                 "-map", "[aout]",
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
@@ -662,13 +780,17 @@ async def procesar_video_individual(item: VideoItem, defaults: LoteRequest, indi
             ]
         else:
             print(f"[JOB {job_id}] Renderizando sin música de fondo (no se halló archivo .mp3).")
+            filter_complex = (
+                f"[0:v]subtitles='{ass_escapado}':fontsdir=/usr/share/fonts/truetype/dejavu[vout];"
+                "[1:a]aresample=44100,volume=1.15[aout]"
+            )
             cmd_final = [
                 "ffmpeg", "-y",
                 "-i", video_concat_path,
                 "-i", ruta_voz,
-                "-vf", filtro_video,
-                "-map", "0:v:0",
-                "-map", "1:a:0",
+                "-filter_complex", filter_complex,
+                "-map", "[vout]",
+                "-map", "[aout]",
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
                 "-crf", "25",
@@ -750,8 +872,9 @@ def health_check() -> Dict[str, Any]:
     mp3s = listar_mp3_disponibles()
     return {
         "status": "online",
-        "version": "3.2.0",
+        "version": "3.5.0",
         "base_dir": BASE_DIR,
+        "voces_permitidas": sorted(VOCES_NATURALES_PERMITIDAS),
         "mp3_detectados": mp3s,
         "total_mp3": len(mp3s)
     }
