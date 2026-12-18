@@ -6,6 +6,11 @@ import shutil
 import base64
 import requests
 import edge_tts
+import PIL.Image
+
+if not hasattr(PIL.Image, "ANTIALIAS"):
+    PIL.Image.ANTIALIAS = PIL.Image.Resampling.LANCZOS
+
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
