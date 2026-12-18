@@ -8,7 +8,7 @@ import subprocess
 import requests
 import edge_tts
 from typing import List, Optional
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, BackgroundTasks, HTTPException
 from pydantic import BaseModel
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -220,39 +220,42 @@ async def procesar_un_video(video: VideoItem, api_key: str, youtube, indice: int
         video_id = subir_a_youtube(youtube, salida_final, video)
         url_yt = "https://youtu.be" + str(video_id)
         log(f"[OK] Subido {video.canal} -> {url_yt}")
-        return {"canal": video.canal, "status": "ok", "url": url_yt}
 
     except Exception as e:
         log(f"[ERROR] Fallo procesando {video.canal}: {e}")
-        return {"canal": video.canal, "status": "error", "detalle": str(e)}
 
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)
 
-@app.get("/")
-def health_check():
-    return {"status": "ok", "servicio": "youtube-shorts-maker"}
-
-@app.post("/crear-lote")
-async def crear_lote(lote: LoteRequest):
-    if not lote.videos:
-        raise HTTPException(status_code=400, detail="La lista de videos está vacía.")
-
+async def procesar_lote_bg(lote: LoteRequest):
     api_key = lote.pixabay_api_key or os.environ.get("PIXABAY_API_KEY")
     if not api_key:
-        raise HTTPException(status_code=500, detail="Falta PIXABAY_API_KEY en Render.")
+        log("[ERROR] Falta PIXABAY_API_KEY en Render.")
+        return
 
     try:
         log("Autenticando con YouTube API...")
         youtube = obtener_cliente_youtube()
     except Exception as e:
         log(f"[ERROR] Fallo OAuth YouTube: {e}")
-        raise HTTPException(status_code=500, detail=f"Error OAuth YouTube: {e}")
+        return
 
-    resultados = []
     total = len(lote.videos)
     for i, video in enumerate(lote.videos, start=1):
-        res = await procesar_un_video(video, api_key, youtube, i, total)
-        resultados.append(res)
+        await procesar_un_video(video, api_key, youtube, i, total)
+    log("=== LOTE COMPLETADO AL 100% ===")
 
-    return {"status": "completed", "resultados": resultados}
+@app.get("/")
+def health_check():
+    return {"status": "ok", "servicio": "youtube-shorts-maker"}
+
+@app.post("/crear-lote", status_code=202)
+async def crear_lote(lote: LoteRequest, background_tasks: BackgroundTasks):
+    if not lote.videos:
+        raise HTTPException(status_code=400, detail="La lista de videos está vacía.")
+
+    background_tasks.add_task(procesar_lote_bg, lote)
+    return {
+        "status": "accepted",
+        "mensaje": f"Procesando {len(lote.videos)} videos secuencialmente con FFmpeg en segundo plano.",
+    }
